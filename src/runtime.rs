@@ -1,9 +1,16 @@
 use libloading::{Library, Symbol};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const INITIAL_OUT_BUF_CAP: usize = 4096;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub payload: String,
+    pub exec_elapsed: Duration,
+}
 
 type NeuralExecFn = unsafe extern "C" fn(
     input_ptr: *const u8,
@@ -67,6 +74,17 @@ impl NativeRuntime {
             .unwrap_or(false)
     }
 
+    /// Preloads a compiled `.so` into the in-memory `Library` cache so subsequent Hot Path calls
+    /// incur zero `dlopen` / symbol resolution overhead.
+    pub fn preload(
+        &mut self,
+        cell_id: &str,
+        version: u32,
+        so_path: &Path,
+    ) -> Result<(), ExecError> {
+        self.ensure_loaded(cell_id, version, so_path).map(|_| ())
+    }
+
     fn ensure_loaded(
         &mut self,
         cell_id: &str,
@@ -106,20 +124,22 @@ impl NativeRuntime {
     }
 
     /// Executes a compiled cell via its C-ABI entry point, transparently handling `-3` buffer
-    /// resizing up to `MAX_OUTPUT_BYTES` (16 MiB).
+    /// resizing up to `MAX_OUTPUT_BYTES` (16 MiB), and returns both the payload and pure C-ABI
+    /// execution time.
     pub fn execute(
         &mut self,
         cell_id: &str,
         version: u32,
         so_path: &Path,
         input_json: &str,
-    ) -> Result<String, ExecError> {
+    ) -> Result<ExecOutput, ExecError> {
         let func = self.ensure_loaded(cell_id, version, so_path)?;
         let input_bytes = input_json.as_bytes();
 
         let mut out_buf = vec![0u8; INITIAL_OUT_BUF_CAP];
         let mut out_len: usize = 0;
 
+        let abi_start = Instant::now();
         let mut status = unsafe {
             func(
                 input_bytes.as_ptr(),
@@ -158,12 +178,16 @@ impl NativeRuntime {
                 });
             }
         }
+        let exec_elapsed = abi_start.elapsed();
 
         let written = out_len.min(out_buf.len());
         let payload = String::from_utf8_lossy(&out_buf[..written]).to_string();
 
         match status {
-            0 => Ok(payload),
+            0 => Ok(ExecOutput {
+                payload,
+                exec_elapsed,
+            }),
             -1 => Err(ExecError::InvalidInput(payload)),
             -2 => Err(ExecError::RuntimeError(payload)),
             -99 => Err(ExecError::Panic(payload)),

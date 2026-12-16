@@ -24,8 +24,13 @@ fn run_demo() -> Result<(), String> {
     println!("[1/3] Invoking cell (Cold Path expected on first run)...");
     let cold = engine.invoke(stats_intent, stats_sig, &input_1)?;
     println!(
-        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  elapsed : {:.2?}\n  output  : {}\n",
-        cold.cell_id, cold.version, cold.path, cold.elapsed, cold.output
+        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  c_abi   : {} µs\n  total   : {:.2?}\n  output  : {}\n",
+        cold.cell_id,
+        cold.version,
+        cold.path,
+        cold.exec_elapsed.as_micros(),
+        cold.elapsed,
+        cold.output
     );
 
     // 2. Hot Path: reuse cached in-memory Library handle (microsecond-level execution)
@@ -33,10 +38,12 @@ fn run_demo() -> Result<(), String> {
     println!("[2/3] Invoking same cell again (Hot Path via in-memory Library cache)...");
     let hot = engine.invoke(stats_intent, stats_sig, &input_2)?;
     println!(
-        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  elapsed : {} µs ({:.2?})\n  output  : {}",
+        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  c_abi   : {} µs ({:.2?})\n  total   : {} µs ({:.2?})\n  output  : {}",
         hot.cell_id,
         hot.version,
         hot.path,
+        hot.exec_elapsed.as_micros(),
+        hot.exec_elapsed,
         hot.elapsed.as_micros(),
         hot.elapsed,
         hot.output
@@ -71,9 +78,16 @@ pub fn run(input: Value) -> Result<Value, String> {
     let edge_input = json!({ "values": [], "divisor": 0.0 });
     let healed = engine.invoke(safe_div_intent, safe_div_sig, &edge_input)?;
     println!(
-        "  cell_id : {}\n  version : v{} (repaired from v{})\n  path    : {:?}\n  elapsed : {:.2?}\n  output  : {}",
-        healed.cell_id, healed.version, seeded.version, healed.path, healed.elapsed, healed.output
+        "  cell_id : {}\n  version : v{} (repaired from v{})\n  path    : {:?}\n  c_abi   : {} µs\n  total   : {:.2?}\n  output  : {}",
+        healed.cell_id,
+        healed.version,
+        seeded.version,
+        healed.path,
+        healed.exec_elapsed.as_micros(),
+        healed.elapsed,
+        healed.output
     );
 
+    engine.flush_memory()?;
     Ok(())
 }

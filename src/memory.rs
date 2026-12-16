@@ -74,6 +74,7 @@ struct MemorySnapshot {
 pub struct NeuronMemory {
     path: PathBuf,
     cells: HashMap<String, CellRecord>,
+    dirty: bool,
 }
 
 impl NeuronMemory {
@@ -99,6 +100,7 @@ impl NeuronMemory {
             return Ok(Self {
                 path,
                 cells: HashMap::new(),
+                dirty: false,
             });
         }
 
@@ -110,11 +112,12 @@ impl NeuronMemory {
         Ok(Self {
             path,
             cells: snapshot.cells,
+            dirty: false,
         })
     }
 
     /// Atomically persists memory.json via a sibling `.tmp` file and `fs::rename`.
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 format!(
@@ -149,7 +152,28 @@ impl NeuronMemory {
                 tmp_path.display(),
                 self.path.display()
             )
-        })
+        })?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.dirty {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn all_cells(&self) -> impl Iterator<Item = &CellRecord> {
+        self.cells.values()
     }
 
     pub fn get(&self, cell_id: &str) -> Option<&CellRecord> {

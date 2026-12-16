@@ -25,6 +25,9 @@ pub struct InvokeResult {
     pub version: u32,
     pub output: Value,
     pub path: ExecutionPath,
+    /// Pure C-ABI `neural_exec` execution latency (excluding disk I/O and orchestration).
+    pub exec_elapsed: Duration,
+    /// End-to-end `invoke()` latency.
     pub elapsed: Duration,
 }
 
@@ -41,7 +44,16 @@ impl NeuralRuntime {
         let memory_path = base_dir.join("memory.json");
         let memory = NeuronMemory::load(memory_path)?;
         let synthesizer = Synthesizer::new(base_dir);
-        let runtime = NativeRuntime::new();
+        let mut runtime = NativeRuntime::new();
+
+        // Preload existing compiled cells into the in-memory Library cache so Hot Path
+        // invocations avoid dlopen overhead even right after process startup.
+        for cell in memory.all_cells() {
+            let so_path = Path::new(&cell.so_path);
+            if so_path.exists() {
+                let _ = runtime.preload(&cell.id, cell.version, so_path);
+            }
+        }
 
         Ok(Self {
             memory,
@@ -52,13 +64,18 @@ impl NeuralRuntime {
     }
 
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.synthesizer = self.synthesizer.with_endpoint(endpoint);
+        self.synthesizer.set_endpoint(endpoint);
         self
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.synthesizer = self.synthesizer.with_model(model);
+        self.synthesizer.set_model(model);
         self
+    }
+
+    /// Flushes deferred Hot Path metadata updates (`invocations`, `next_cells`) to `memory.json`.
+    pub fn flush_memory(&mut self) -> Result<(), String> {
+        self.memory.flush()
     }
 
     /// Invokes a cell by `intent` and `signature`, using Hot Path when available,
@@ -74,29 +91,35 @@ impl NeuralRuntime {
         let input_json = serde_json::to_string(input)
             .map_err(|e| format!("Failed to serialize input JSON: {e}"))?;
 
-        if let Some(existing) = self.memory.get(&cell_id).cloned() {
-            if Path::new(&existing.so_path).exists() {
-                match self.runtime.execute(
-                    &cell_id,
-                    existing.version,
-                    Path::new(&existing.so_path),
-                    &input_json,
-                ) {
-                    Ok(out_str) => {
-                        let output: Value = serde_json::from_str(&out_str).map_err(|e| {
-                            format!("Cell {cell_id} returned invalid JSON output: {e}")
-                        })?;
-                        self.record_success(&cell_id)?;
+        if let Some((version, invocations, so_path)) = self
+            .memory
+            .get(&cell_id)
+            .map(|r| (r.version, r.invocations, r.so_path.clone()))
+        {
+            let so_path_ref = Path::new(&so_path);
+            let is_ready = self.runtime.is_cached(&cell_id, version) || so_path_ref.exists();
+            if is_ready {
+                match self
+                    .runtime
+                    .execute(&cell_id, version, so_path_ref, &input_json)
+                {
+                    Ok(exec_out) => {
+                        let output: Value = serde_json::from_str(&exec_out.payload).map_err(
+                            |e| format!("Cell {cell_id} returned invalid JSON output: {e}"),
+                        )?;
+                        // Hot Path: update counters in memory without blocking on disk fsync.
+                        self.record_success(&cell_id, false)?;
                         return Ok(InvokeResult {
                             cell_id,
-                            version: existing.version,
+                            version,
                             output,
                             path: ExecutionPath::Hot,
+                            exec_elapsed: exec_out.exec_elapsed,
                             elapsed: start.elapsed(),
                         });
                     }
                     Err(exec_err) => {
-                        match classify_runtime_error(&exec_err, existing.invocations) {
+                        match classify_runtime_error(&exec_err, invocations) {
                             ErrorAction::ReturnToCaller => {
                                 return Err(exec_err.to_string());
                             }
@@ -161,6 +184,11 @@ impl NeuralRuntime {
             .synthesizer
             .compile_cell(&cell_id, next_version, source_code)
             .map_err(|e| format!("Failed to compile seeded cell {cell_id}: {}", e.stderr))?;
+
+        // Preload immediately into the in-memory Library cache.
+        self.runtime
+            .preload(&cell_id, next_version, &so_path)
+            .map_err(|e| e.to_string())?;
 
         let record = CellRecord {
             id: cell_id.clone(),
@@ -273,16 +301,22 @@ impl NeuralRuntime {
             self.memory.save()?;
             base_version = candidate_version;
 
-            // Execute the newly promoted versioned .so (replaces cached Library handle).
+            // Preload the newly promoted versioned .so into the in-memory Library cache
+            // immediately after Cold Path / Self-Healing compilation.
+            self.runtime
+                .preload(cell_id, candidate_version, &compiled_so)
+                .map_err(|e| e.to_string())?;
+
+            // Execute the newly promoted versioned .so from cache.
             match self
                 .runtime
                 .execute(cell_id, candidate_version, &compiled_so, input_json)
             {
-                Ok(out_str) => {
-                    let output: Value = serde_json::from_str(&out_str).map_err(|e| {
+                Ok(exec_out) => {
+                    let output: Value = serde_json::from_str(&exec_out.payload).map_err(|e| {
                         format!("Cell {cell_id} returned invalid JSON output: {e}")
                     })?;
-                    self.record_success(cell_id)?;
+                    self.record_success(cell_id, true)?;
 
                     let path = if !is_repair && attempt == 1 {
                         ExecutionPath::Cold
@@ -298,6 +332,7 @@ impl NeuralRuntime {
                         version: candidate_version,
                         output,
                         path,
+                        exec_elapsed: exec_out.exec_elapsed,
                         elapsed: start.elapsed(),
                     });
                 }
@@ -340,7 +375,7 @@ impl NeuralRuntime {
         ))
     }
 
-    fn record_success(&mut self, cell_id: &str) -> Result<(), String> {
+    fn record_success(&mut self, cell_id: &str, persist_now: bool) -> Result<(), String> {
         if let Some(rec) = self.memory.get_mut(cell_id) {
             rec.invocations += 1;
         }
@@ -348,7 +383,18 @@ impl NeuralRuntime {
             self.memory.record_transition(prev, cell_id);
         }
         self.last_cell_id = Some(cell_id.to_string());
-        self.memory.save()
+        if persist_now {
+            self.memory.save()
+        } else {
+            self.memory.mark_dirty();
+            Ok(())
+        }
+    }
+}
+
+impl Drop for NeuralRuntime {
+    fn drop(&mut self) {
+        let _ = self.memory.flush();
     }
 }
 
@@ -374,5 +420,137 @@ fn classify_runtime_error(err: &ExecError, invocations: u64) -> ErrorAction {
         ExecError::RuntimeError(_) => ErrorAction::SelfHeal(-2),
         ExecError::Panic(_) => ErrorAction::SelfHeal(-99),
         ExecError::UnknownStatus { code, .. } => ErrorAction::SelfHeal(*code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_error_classification_rules() {
+        assert!(matches!(
+            classify_runtime_error(
+                &ExecError::OutputTooLarge {
+                    required: 100,
+                    max: 50
+                },
+                0
+            ),
+            ErrorAction::ReturnToCaller
+        ));
+        assert!(matches!(
+            classify_runtime_error(&ExecError::InvalidInput("bad".into()), 0),
+            ErrorAction::SelfHeal(-1)
+        ));
+        assert!(matches!(
+            classify_runtime_error(&ExecError::InvalidInput("bad".into()), 5),
+            ErrorAction::ReturnToCaller
+        ));
+        assert!(matches!(
+            classify_runtime_error(&ExecError::RuntimeError("div0".into()), 5),
+            ErrorAction::SelfHeal(-2)
+        ));
+        assert!(matches!(
+            classify_runtime_error(&ExecError::Panic("oob".into()), 5),
+            ErrorAction::SelfHeal(-99)
+        ));
+    }
+
+    #[test]
+    fn test_hot_path_panic_capture_and_buffer_resize() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // Copy workspace Cargo.lock so compiled test cells can build completely offline.
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let mut engine = NeuralRuntime::new(&test_dir).expect("init runtime");
+
+        // 1. Seed a valid cell and verify immediate preload + fast Hot Path.
+        let sum_src = r#"use serde_json::{json, Value};
+pub fn run(input: Value) -> Result<Value, String> {
+    let a = input["a"].as_i64().ok_or("missing a")?;
+    let b = input["b"].as_i64().ok_or("missing b")?;
+    Ok(json!({ "sum": a + b }))
+}
+"#;
+        let rec = engine
+            .seed_cell_source("add two ints", "{ a: int, b: int } -> { sum: int }", sum_src)
+            .expect("seed sum cell");
+        assert!(engine.runtime.is_cached(&rec.id, rec.version));
+
+        let res = engine
+            .invoke(
+                "add two ints",
+                "{ a: int, b: int } -> { sum: int }",
+                &json!({ "a": 19, "b": 23 }),
+            )
+            .expect("hot path invoke");
+        assert_eq!(res.path, ExecutionPath::Hot);
+        assert_eq!(res.output, json!({ "sum": 42 }));
+        assert!(
+            res.exec_elapsed.as_micros() < 500,
+            "expected fast C-ABI execution, got {:?}",
+            res.exec_elapsed
+        );
+
+        // 2. Seed a panicking cell and verify -99 captures exact panic message + src/cell.rs location.
+        let panic_src = r#"use serde_json::Value;
+pub fn run(_input: Value) -> Result<Value, String> {
+    let empty: Vec<i32> = Vec::new();
+    let _ = empty[0];
+    Ok(Value::Null)
+}
+"#;
+        let panic_rec = engine
+            .seed_cell_source("panic cell", "{} -> null", panic_src)
+            .expect("seed panic cell");
+        let panic_err = engine
+            .runtime
+            .execute(
+                &panic_rec.id,
+                panic_rec.version,
+                Path::new(&panic_rec.so_path),
+                "{}",
+            )
+            .expect_err("expected panic error");
+        match panic_err {
+            ExecError::Panic(msg) => {
+                assert!(
+                    msg.contains("index out of bounds") && msg.contains("src/cell.rs:"),
+                    "expected panic message with location, got: {msg}"
+                );
+            }
+            other => panic!("expected ExecError::Panic, got {other:?}"),
+        }
+
+        // 3. Seed a large-output cell (> 4 KiB) to verify transparent -3 buffer resize.
+        let big_src = r#"use serde_json::{json, Value};
+pub fn run(_input: Value) -> Result<Value, String> {
+    Ok(json!({ "blob": "x".repeat(12000) }))
+}
+"#;
+        let _big_rec = engine
+            .seed_cell_source("big output", "{} -> { blob: string }", big_src)
+            .expect("seed big cell");
+        let big_res = engine
+            .invoke("big output", "{} -> { blob: string }", &json!({}))
+            .expect("large output invoke");
+        assert_eq!(
+            big_res.output["blob"].as_str().map(str::len),
+            Some(12000)
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

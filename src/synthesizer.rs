@@ -10,9 +10,65 @@ pub const DEFAULT_MODEL: &str = "local-model";
 const FFI_HARNESS_RS: &str = r#"#[forbid(unsafe_code)]
 mod cell;
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::cell::{Cell, RefCell};
+use std::panic::{self, catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
+
+thread_local! {
+    static IN_CELL_EXEC: Cell<bool> = const { Cell::new(false) };
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+static PANIC_HOOK_INIT: OnceLock<()> = OnceLock::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK_INIT.get_or_init(|| {
+        let prev_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if IN_CELL_EXEC.with(|active| active.get()) {
+                let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                let formatted = match info.location() {
+                    Some(loc) => {
+                        format!("{msg} at {}:{}:{}", loc.file(), loc.line(), loc.column())
+                    }
+                    None => msg,
+                };
+                LAST_PANIC.with(|slot| {
+                    *slot.borrow_mut() = Some(formatted);
+                });
+            } else {
+                prev_hook(info);
+            }
+        }));
+    });
+}
+
+struct PanicCaptureGuard;
+
+impl PanicCaptureGuard {
+    fn enter() -> Self {
+        install_panic_hook();
+        LAST_PANIC.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        IN_CELL_EXEC.with(|active| active.set(true));
+        Self
+    }
+}
+
+impl Drop for PanicCaptureGuard {
+    fn drop(&mut self) {
+        IN_CELL_EXEC.with(|active| active.set(false));
+    }
+}
 
 unsafe fn write_error(out_ptr: *mut u8, out_cap: usize, out_len: *mut usize, msg: &str) {
     let bytes = msg.as_bytes();
@@ -41,6 +97,8 @@ pub extern "C" fn neural_exec(
         return -1;
     }
 
+    let _panic_guard = PanicCaptureGuard::enter();
+
     let result = catch_unwind(AssertUnwindSafe(|| {
         let input_bytes = if input_len == 0 {
             &[]
@@ -51,7 +109,9 @@ pub extern "C" fn neural_exec(
         let input_str = match std::str::from_utf8(input_bytes) {
             Ok(s) => s,
             Err(e) => {
-                unsafe { write_error(out_ptr, out_cap, out_len, &format!("Invalid UTF-8 input: {e}")) };
+                unsafe {
+                    write_error(out_ptr, out_cap, out_len, &format!("Invalid UTF-8 input: {e}"));
+                }
                 return -1;
             }
         };
@@ -59,7 +119,9 @@ pub extern "C" fn neural_exec(
         let input_val: serde_json::Value = match serde_json::from_str(input_str) {
             Ok(v) => v,
             Err(e) => {
-                unsafe { write_error(out_ptr, out_cap, out_len, &format!("Invalid JSON input: {e}")) };
+                unsafe {
+                    write_error(out_ptr, out_cap, out_len, &format!("Invalid JSON input: {e}"));
+                }
                 return -1;
             }
         };
@@ -108,13 +170,16 @@ pub extern "C" fn neural_exec(
     match result {
         Ok(code) => code,
         Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown panic".to_string()
-            };
+            let captured = LAST_PANIC.with(|slot| slot.borrow_mut().take());
+            let msg = captured.unwrap_or_else(|| {
+                if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                }
+            });
             unsafe {
                 write_error(out_ptr, out_cap, out_len, &format!("panic: {msg}"));
             }
@@ -190,6 +255,14 @@ impl Synthesizer {
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
         self
+    }
+
+    pub fn set_endpoint(&mut self, endpoint: impl Into<String>) {
+        self.endpoint = endpoint.into();
+    }
+
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.model = model.into();
     }
 
     /// Requests safe Rust cell source (`src/cell.rs`) from the local OpenAI-compatible LLM.
