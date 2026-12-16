@@ -1,0 +1,429 @@
+use crate::memory::ErrorEntry;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
+pub const DEFAULT_MODEL: &str = "local-model";
+
+const FFI_HARNESS_RS: &str = r#"#[forbid(unsafe_code)]
+mod cell;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::slice;
+
+unsafe fn write_error(out_ptr: *mut u8, out_cap: usize, out_len: *mut usize, msg: &str) {
+    let bytes = msg.as_bytes();
+    let mut n = bytes.len().min(out_cap);
+    while n > 0 && !msg.is_char_boundary(n) {
+        n -= 1;
+    }
+    if n > 0 && !out_ptr.is_null() {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+    }
+    *out_len = n;
+}
+
+#[no_mangle]
+pub extern "C" fn neural_exec(
+    input_ptr: *const u8,
+    input_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null()
+        || (input_ptr.is_null() && input_len > 0)
+        || (out_ptr.is_null() && out_cap > 0)
+    {
+        return -1;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let input_bytes = if input_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(input_ptr, input_len) }
+        };
+
+        let input_str = match std::str::from_utf8(input_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { write_error(out_ptr, out_cap, out_len, &format!("Invalid UTF-8 input: {e}")) };
+                return -1;
+            }
+        };
+
+        let input_val: serde_json::Value = match serde_json::from_str(input_str) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_error(out_ptr, out_cap, out_len, &format!("Invalid JSON input: {e}")) };
+                return -1;
+            }
+        };
+
+        let output_val = match cell::run(input_val) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_error(out_ptr, out_cap, out_len, &e) };
+                return -2;
+            }
+        };
+
+        let output_bytes = match serde_json::to_vec(&output_val) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    write_error(
+                        out_ptr,
+                        out_cap,
+                        out_len,
+                        &format!("Failed to serialize output JSON: {e}"),
+                    );
+                }
+                return -2;
+            }
+        };
+
+        if output_bytes.len() > out_cap {
+            unsafe {
+                *out_len = output_bytes.len();
+            }
+            return -3;
+        }
+
+        if !output_bytes.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(output_bytes.as_ptr(), out_ptr, output_bytes.len());
+            }
+        }
+        unsafe {
+            *out_len = output_bytes.len();
+        }
+        0
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            unsafe {
+                write_error(out_ptr, out_cap, out_len, &format!("panic: {msg}"));
+            }
+            -99
+        }
+    }
+}
+"#;
+
+#[derive(Debug, Clone)]
+pub struct SynthesisRequest<'a> {
+    pub intent: &'a str,
+    pub signature: &'a str,
+    pub previous_source: Option<&'a str>,
+    pub error_history: &'a [ErrorEntry],
+}
+
+#[derive(Debug)]
+pub struct CompileFailure {
+    pub exit_code: i32,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Synthesizer {
+    endpoint: String,
+    model: String,
+    base_dir: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+    temperature: f32,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatChoiceMessage,
+}
+
+#[derive(Deserialize)]
+struct ChatChoiceMessage {
+    content: String,
+}
+
+impl Synthesizer {
+    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            endpoint: DEFAULT_LLM_ENDPOINT.to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            base_dir: base_dir.into(),
+        }
+    }
+
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = endpoint.into();
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    /// Requests safe Rust cell source (`src/cell.rs`) from the local OpenAI-compatible LLM.
+    pub fn synthesize_source(&self, req: &SynthesisRequest<'_>) -> Result<String, String> {
+        let system_prompt = "\
+You are a Rust code synthesis engine for neural-invoke.
+Generate ONLY valid, safe Rust source code for `src/cell.rs` (no prose, no explanations).
+
+Mandatory requirements:
+1. Export exactly this function signature:
+   `pub fn run(input: serde_json::Value) -> Result<serde_json::Value, String>`
+2. `#![forbid(unsafe_code)]` is enforced by the host harness. Never use `unsafe`.
+3. Allowed crates ONLY: Rust `std`, `serde` (with `derive`), and `serde_json`. Do NOT import any other external crates.
+4. Handle edge cases gracefully by returning `Err(String)` rather than panicking (`unwrap`, out-of-bounds indexing, division by zero).
+5. Do not perform network I/O or filesystem writes unless explicitly required by the intent.";
+
+        let mut user_prompt = format!(
+            "Intent: {}\nSignature: {}\n",
+            req.intent.trim(),
+            req.signature.trim()
+        );
+
+        if let Some(prev) = req.previous_source {
+            user_prompt.push_str("\nPreviously failing `src/cell.rs`:\n```rust\n");
+            user_prompt.push_str(prev);
+            user_prompt.push_str("\n```\n");
+        }
+
+        if !req.error_history.is_empty() {
+            user_prompt.push_str("\nRecent error history (newest last):\n");
+            for (idx, err) in req.error_history.iter().enumerate() {
+                user_prompt.push_str(&format!(
+                    "{}. phase={:?}, code={}, message={}\n",
+                    idx + 1,
+                    err.phase,
+                    err.code,
+                    err.message
+                ));
+                if let Some(sample) = &err.input_sample {
+                    user_prompt.push_str(&format!("   input_sample={sample}\n"));
+                }
+            }
+            user_prompt.push_str(
+                "\nFix the root cause of the failure(s) above and output the complete corrected `src/cell.rs`.\n",
+            );
+        }
+
+        let payload = ChatRequest {
+            model: &self.model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt.to_string(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_prompt,
+                },
+            ],
+            temperature: 0.1,
+        };
+
+        let response = ureq::post(&self.endpoint)
+            .send_json(&payload)
+            .map_err(|e| format!("LLM request to {} failed: {e}", self.endpoint))?;
+
+        let parsed: ChatResponse = response
+            .into_json()
+            .map_err(|e| format!("Failed to parse LLM response JSON: {e}"))?;
+
+        let raw_content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message.content)
+            .ok_or_else(|| "LLM returned no choices".to_string())?;
+
+        let cleaned = strip_markdown_fences(&raw_content);
+        if cleaned.is_empty() {
+            return Err("LLM returned empty source code".to_string());
+        }
+        Ok(cleaned)
+    }
+
+    /// Writes `Cargo.toml`, fixed `src/lib.rs`, and synthesized `src/cell.rs`, compiles as `cdylib`
+    /// using the shared `CARGO_TARGET_DIR`, and copies the output to `.neural_invoke/bin/<cell_id>_v<version>.so`.
+    pub fn compile_cell(
+        &self,
+        cell_id: &str,
+        version: u32,
+        cell_source: &str,
+    ) -> Result<PathBuf, CompileFailure> {
+        let abs_base = self.absolute_base_dir().map_err(|msg| CompileFailure {
+            exit_code: -1,
+            stderr: msg,
+        })?;
+
+        let build_dir = abs_base.join("build").join(cell_id);
+        let src_dir = build_dir.join("src");
+        let target_dir = abs_base.join("target");
+        let bin_dir = abs_base.join("bin");
+
+        fs::create_dir_all(&src_dir).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to create build src dir {}: {e}", src_dir.display()),
+        })?;
+        fs::create_dir_all(&bin_dir).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to create bin dir {}: {e}", bin_dir.display()),
+        })?;
+
+        let cargo_toml = format!(
+            r#"[package]
+name = "{cell_id}"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "unwind"
+
+[dependencies]
+serde = {{ version = "1", features = ["derive"] }}
+serde_json = "1"
+"#
+        );
+
+        fs::write(build_dir.join("Cargo.toml"), cargo_toml).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to write cell Cargo.toml: {e}"),
+        })?;
+        fs::write(src_dir.join("lib.rs"), FFI_HARNESS_RS).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to write FFI harness src/lib.rs: {e}"),
+        })?;
+        fs::write(src_dir.join("cell.rs"), cell_source).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to write cell src/cell.rs: {e}"),
+        })?;
+
+        let shared_lock = abs_base.join("Cargo.lock");
+        let cell_lock = build_dir.join("Cargo.lock");
+        let use_offline = shared_lock.exists();
+        if use_offline {
+            let _ = fs::copy(&shared_lock, &cell_lock);
+        }
+
+        let mut cmd = Command::new("cargo");
+        cmd.arg("build")
+            .arg("--release")
+            .current_dir(&build_dir)
+            .env("CARGO_TARGET_DIR", &target_dir);
+        if use_offline {
+            cmd.arg("--offline");
+        }
+
+        let output = cmd.output().map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to invoke cargo build: {e}"),
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(CompileFailure {
+                exit_code: output.status.code().unwrap_or(1),
+                stderr,
+            });
+        }
+
+        // Persist Cargo.lock after initial warmup so subsequent cell builds can run --offline.
+        if !shared_lock.exists() && cell_lock.exists() {
+            let _ = fs::copy(&cell_lock, &shared_lock);
+        }
+
+        let built_so = target_dir
+            .join("release")
+            .join(format!("lib{cell_id}.so"));
+        if !built_so.exists() {
+            return Err(CompileFailure {
+                exit_code: -1,
+                stderr: format!("Expected compiled library not found at {}", built_so.display()),
+            });
+        }
+
+        let dest_rel = self
+            .base_dir
+            .join("bin")
+            .join(format!("{cell_id}_v{version}.so"));
+        let dest_abs = bin_dir.join(format!("{cell_id}_v{version}.so"));
+        let tmp_abs = bin_dir.join(format!("{cell_id}_v{version}.so.tmp"));
+
+        fs::copy(&built_so, &tmp_abs).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to copy compiled .so to temp path: {e}"),
+        })?;
+        fs::rename(&tmp_abs, &dest_abs).map_err(|e| CompileFailure {
+            exit_code: -1,
+            stderr: format!("Failed to move compiled .so to {}: {e}", dest_abs.display()),
+        })?;
+
+        Ok(dest_rel)
+    }
+
+    fn absolute_base_dir(&self) -> Result<PathBuf, String> {
+        if self.base_dir.is_absolute() {
+            Ok(self.base_dir.clone())
+        } else {
+            let cwd = std::env::current_dir()
+                .map_err(|e| format!("Failed to resolve current working directory: {e}"))?;
+            Ok(cwd.join(&self.base_dir))
+        }
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+}
+
+/// Strips surrounding markdown code fences (e.g. ```rust ... ```) from LLM output.
+pub fn strip_markdown_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start_idx) = trimmed.find("```") {
+        let after_fence = &trimmed[start_idx + 3..];
+        let code_start = match after_fence.find('\n') {
+            Some(nl) => nl + 1,
+            None => 0,
+        };
+        let rest = &after_fence[code_start..];
+        if let Some(end_idx) = rest.rfind("```") {
+            return rest[..end_idx].trim().to_string();
+        }
+        return rest.trim().to_string();
+    }
+    trimmed.to_string()
+}

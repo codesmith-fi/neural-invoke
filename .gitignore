@@ -1,0 +1,17 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# neural-invoke runtime build cache, compiled cells, and state
+/.neural_invoke/
+
+# Temporary, backup, and editor swap files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
