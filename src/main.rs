@@ -1,7 +1,7 @@
 use neural_invoke::bus::{demo_cells, PipelineStage, SignalBus};
 use neural_invoke::meta::{
-    analyze_worst_cell, attempt_hot_swap, synthesize_cell_logic, validate_llm_output,
-    wrap_and_compile, HotSwapOutcome, MetaSolveRequest,
+    analyze_worst_cell, attempt_hot_swap, run_meta_fallback_chain, wrap_and_compile,
+    HotSwapOutcome, MetaSolveRequest,
 };
 use neural_invoke::observe::{inspect_dir, DEFAULT_RECENT_LIMIT};
 use neural_invoke::signal::{Intent, Signal};
@@ -290,7 +290,7 @@ pub fn run(_input: Value) -> Result<Value, String> {
         }
     }
 
-    // 6b. Hot-Swap test: synthesize pure logic (local LLM or deterministic fallback) -> validate -> compile -> shadow test -> hot-swap
+    // 6b. Hot-Swap test via v0.5 sequential fallback chain (PrimaryLlm -> SecondaryLlm -> TemplateFallback)
     let meta_req = MetaSolveRequest {
         target: worst,
         intent_description: panic_stage.intent.clone(),
@@ -298,26 +298,13 @@ pub fn run(_input: Value) -> Result<Value, String> {
         latency_budget_us: 500.0,
         test_inputs: shadow_inputs.clone(),
     };
-    let (pure_logic, used_fallback) = synthesize_cell_logic(&meta_req, None, None, true)?;
-    validate_llm_output(&pure_logic)?;
-
-    let good_ver = live_ver + 2;
-    let (good_so, good_src) =
-        wrap_and_compile(&engine, &rec_p.id, "faulty_probe", good_ver, &pure_logic)?;
-    let swap_res = attempt_hot_swap(
-        &mut engine,
-        &rec_p.id,
-        "faulty_probe",
-        &panic_stage.intent,
-        &panic_stage.signature,
-        good_ver,
-        &good_so,
-        &good_src,
-        &shadow_inputs,
-        500.0,
-    )?;
-    let swap_ok = matches!(swap_res, HotSwapOutcome::Swapped { .. });
-    match &swap_res {
+    let chain_res = run_meta_fallback_chain(&mut engine, &meta_req, None, None, None)?;
+    let swap_ok = matches!(chain_res.outcome, HotSwapOutcome::Swapped { .. });
+    let source_label = chain_res
+        .winning_source
+        .map(|s| s.as_str())
+        .unwrap_or("none");
+    match &chain_res.outcome {
         HotSwapOutcome::Swapped {
             old_version,
             new_version,
@@ -329,7 +316,7 @@ pub fn run(_input: Value) -> Result<Value, String> {
                 "  hot_swap_test        : Swapped v{} -> v{} (source={}, cases={}, archived_v={:?}, avg_lat={:.2}µs, panics={})",
                 old_version,
                 new_version,
-                if used_fallback { "deterministic_fallback" } else { "local_llm" },
+                source_label,
                 report.total_cases,
                 archived.as_ref().map(|a| a.version),
                 report.avg_latency_us,

@@ -2,8 +2,8 @@ use crate::memory::{CellRecord, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
 use crate::signal::{now_us, Intent, Signal, Trace};
 use crate::synthesizer::{
-    build_meta_user_prompt, strip_markdown_fences, DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL,
-    META_CELL_SYSTEM_PROMPT,
+    build_meta_user_prompt, strip_markdown_fences, GeneratorSource, SecondaryLlmConfig,
+    DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL, META_CELL_SYSTEM_PROMPT,
 };
 use crate::NeuralRuntime;
 use serde::{Deserialize, Serialize};
@@ -1014,6 +1014,35 @@ pub fn attempt_hot_swap(
     test_inputs: &[Signal],
     budget_us: f64,
 ) -> Result<HotSwapOutcome, String> {
+    attempt_hot_swap_with_source(
+        engine,
+        cell_id,
+        role,
+        intent_description,
+        signature,
+        candidate_version,
+        candidate_so,
+        candidate_source,
+        test_inputs,
+        budget_us,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attempt_hot_swap_with_source(
+    engine: &mut NeuralRuntime,
+    cell_id: &str,
+    role: &str,
+    intent_description: &str,
+    signature: &str,
+    candidate_version: u32,
+    candidate_so: &Path,
+    candidate_source: &str,
+    test_inputs: &[Signal],
+    budget_us: f64,
+    source: Option<GeneratorSource>,
+) -> Result<HotSwapOutcome, String> {
     let has_cell_history = engine.bus.traces().iter().any(|t| t.cell_id == cell_id);
     let replay_suite;
     let effective_inputs: &[Signal] = if has_cell_history || test_inputs.is_empty() {
@@ -1103,10 +1132,17 @@ pub fn attempt_hot_swap(
     engine.memory.upsert(updated);
     engine.memory.save()?;
 
-    // Record swap Trace into SignalBus.
+    // Record swap Trace into SignalBus (preserving `meta_hot_swap` substring compatibility).
+    let swap_action = match source {
+        Some(src) => format!(
+            "{role}:meta_hot_swap(v{old_version}->v{candidate_version},source={})",
+            src.as_str()
+        ),
+        None => format!("{role}:meta_hot_swap(v{old_version}->v{candidate_version})"),
+    };
     engine.bus.record(Trace {
         cell_id: cell_id.to_string(),
-        action: format!("{role}:meta_hot_swap(v{old_version}->v{candidate_version})"),
+        action: swap_action,
         confidence_delta: 0.10,
         timestamp_us: now_us(),
     });
@@ -1118,6 +1154,172 @@ pub fn attempt_hot_swap(
         archived,
         report,
     })
+}
+
+/// Result of running the sequential Cold Path generator fallback chain.
+#[derive(Debug, Clone)]
+pub struct FallbackChainResult {
+    pub outcome: HotSwapOutcome,
+    pub winning_source: Option<GeneratorSource>,
+    pub attempted_sources: Vec<GeneratorSource>,
+}
+
+/// Runs the sequential Cold Path fallback chain:
+/// 1. `PrimaryLlm` (`local_llm`) -> compile & shadow_test -> if pass, stop and return `Swapped`.
+/// 2. `SecondaryLlm` (`secondary_llm`, if configured via argument or env) -> compile & shadow_test.
+/// 3. `TemplateFallback` (`template_fallback`) -> compile & shadow_test.
+pub fn run_meta_fallback_chain(
+    engine: &mut NeuralRuntime,
+    req: &MetaSolveRequest,
+    primary_endpoint: Option<&str>,
+    primary_model: Option<&str>,
+    secondary: Option<&SecondaryLlmConfig>,
+) -> Result<FallbackChainResult, String> {
+    let feedback = summarize_recent_failures(
+        engine.bus.traces(),
+        &req.target.cell_id,
+        DEFAULT_FAILURE_FEEDBACK_ITEMS,
+    );
+    let p_url = primary_endpoint.unwrap_or(DEFAULT_LLM_ENDPOINT).to_string();
+    let p_model = primary_model.unwrap_or(DEFAULT_MODEL).to_string();
+    let fb_primary = feedback.clone();
+
+    let sec_cfg = secondary.cloned().or_else(SecondaryLlmConfig::from_env);
+    let sec_provider = sec_cfg.map(|cfg| {
+        let fb_sec = feedback;
+        move |r: &MetaSolveRequest| request_llm_cell_logic(r, &fb_sec, &cfg.endpoint, &cfg.model)
+    });
+
+    run_meta_fallback_chain_with_providers(
+        engine,
+        req,
+        move |r| request_llm_cell_logic(r, &fb_primary, &p_url, &p_model),
+        sec_provider,
+    )
+}
+
+/// Core sequential fallback chain runner with injectable primary/secondary generator closures
+/// for deterministic testing without live HTTP servers.
+pub fn run_meta_fallback_chain_with_providers<FPrimary, FSecondary>(
+    engine: &mut NeuralRuntime,
+    req: &MetaSolveRequest,
+    primary_fn: FPrimary,
+    secondary_fn: Option<FSecondary>,
+) -> Result<FallbackChainResult, String>
+where
+    FPrimary: FnOnce(&MetaSolveRequest) -> Result<String, String>,
+    FSecondary: FnOnce(&MetaSolveRequest) -> Result<String, String>,
+{
+    let cell_id = &req.target.cell_id;
+    let role = &req.target.role;
+    let base_version = engine
+        .memory
+        .get(cell_id)
+        .map(|r| r.version)
+        .unwrap_or(req.target.current_version);
+    let mut next_version = allocate_fresh_version(engine, cell_id, base_version);
+    let mut attempted_sources = Vec::with_capacity(3);
+
+    // 1. PrimaryLlm
+    attempted_sources.push(GeneratorSource::PrimaryLlm);
+    if let Ok(code) = primary_fn(req) {
+        let ver = next_version;
+        next_version = allocate_fresh_version(engine, cell_id, ver);
+        if let Ok((so, src)) = wrap_and_compile(engine, cell_id, role, ver, &code) {
+            let outcome = attempt_hot_swap_with_source(
+                engine,
+                cell_id,
+                role,
+                &req.intent_description,
+                &req.signature,
+                ver,
+                &so,
+                &src,
+                &req.test_inputs,
+                req.latency_budget_us,
+                Some(GeneratorSource::PrimaryLlm),
+            )?;
+            if matches!(outcome, HotSwapOutcome::Swapped { .. }) {
+                return Ok(FallbackChainResult {
+                    outcome,
+                    winning_source: Some(GeneratorSource::PrimaryLlm),
+                    attempted_sources,
+                });
+            }
+        }
+    }
+
+    // 2. SecondaryLlm (only if configured)
+    if let Some(sec_fn) = secondary_fn {
+        attempted_sources.push(GeneratorSource::SecondaryLlm);
+        if let Ok(code) = sec_fn(req) {
+            let ver = next_version;
+            next_version = allocate_fresh_version(engine, cell_id, ver);
+            if let Ok((so, src)) = wrap_and_compile(engine, cell_id, role, ver, &code) {
+                let outcome = attempt_hot_swap_with_source(
+                    engine,
+                    cell_id,
+                    role,
+                    &req.intent_description,
+                    &req.signature,
+                    ver,
+                    &so,
+                    &src,
+                    &req.test_inputs,
+                    req.latency_budget_us,
+                    Some(GeneratorSource::SecondaryLlm),
+                )?;
+                if matches!(outcome, HotSwapOutcome::Swapped { .. }) {
+                    return Ok(FallbackChainResult {
+                        outcome,
+                        winning_source: Some(GeneratorSource::SecondaryLlm),
+                        attempted_sources,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. TemplateFallback (deterministic safe fallback)
+    attempted_sources.push(GeneratorSource::TemplateFallback);
+    let fallback_code = deterministic_fallback_logic(req);
+    let ver = next_version;
+    let (so, src) = wrap_and_compile(engine, cell_id, role, ver, &fallback_code)?;
+    let outcome = attempt_hot_swap_with_source(
+        engine,
+        cell_id,
+        role,
+        &req.intent_description,
+        &req.signature,
+        ver,
+        &so,
+        &src,
+        &req.test_inputs,
+        req.latency_budget_us,
+        Some(GeneratorSource::TemplateFallback),
+    )?;
+    let winning_source = if matches!(outcome, HotSwapOutcome::Swapped { .. }) {
+        Some(GeneratorSource::TemplateFallback)
+    } else {
+        None
+    };
+
+    Ok(FallbackChainResult {
+        outcome,
+        winning_source,
+        attempted_sources,
+    })
+}
+
+/// Allocates a strictly fresh version number whose `.so` filename does not yet exist on disk,
+/// preventing Linux `glibc` `dlopen` (`NODELETE`/TLS) from returning a previously rejected binary.
+fn allocate_fresh_version(engine: &NeuralRuntime, cell_id: &str, min_version: u32) -> u32 {
+    let bin_dir = engine.synthesizer.base_dir().join("bin");
+    let mut v = min_version + 1;
+    while bin_dir.join(format!("{cell_id}_v{v}.so")).exists() {
+        v += 1;
+    }
+    v
 }
 
 /// Evaluates a live production run against `engine.meta_guard`'s probation window:
@@ -1664,5 +1866,140 @@ pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) { (input.t
         ];
         assert!(summarize_recent_failures(&clean, "target_cell", 3).is_empty());
         assert!(summarize_recent_failures(&traces, "unknown_cell", 3).is_empty());
+    }
+
+    #[test]
+    fn test_fallback_chain_primary_fail_falls_back_to_template() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v05_fb_template_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let mut engine = NeuralRuntime::new(&test_dir).expect("init runtime");
+        let stage = demo_cells::optimizer_stage();
+        let live_v1 = engine
+            .ensure_cell_source(&stage.intent, &stage.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("seed live v1");
+
+        let req = MetaSolveRequest {
+            target: FailureContext {
+                cell_id: live_v1.id.clone(),
+                role: "optimizer".to_string(),
+                current_version: 1,
+                panic_count: 1,
+                failure_count: 1,
+                avg_c_abi_us: 20.0,
+                failure_examples: vec!["optimizer:panic(-99): oob".to_string()],
+            },
+            intent_description: stage.intent.clone(),
+            signature: stage.signature.clone(),
+            latency_budget_us: 500.0,
+            test_inputs: vec![Signal::new(Intent::Optimization, "test_case", 0.75, "test")],
+        };
+
+        // Primary fails (timeout/error), Secondary is None (skipped) -> TemplateFallback succeeds.
+        let res = run_meta_fallback_chain_with_providers(
+            &mut engine,
+            &req,
+            |_| Err("primary LLM timed out".to_string()),
+            None::<fn(&MetaSolveRequest) -> Result<String, String>>,
+        )
+        .expect("fallback chain");
+
+        assert_eq!(res.winning_source, Some(GeneratorSource::TemplateFallback));
+        assert_eq!(
+            res.attempted_sources,
+            vec![GeneratorSource::PrimaryLlm, GeneratorSource::TemplateFallback]
+        );
+        assert!(matches!(res.outcome, HotSwapOutcome::Swapped { .. }));
+        assert!(engine
+            .bus
+            .traces()
+            .iter()
+            .any(|t| t.action.contains("meta_hot_swap") && t.action.contains("source=template_fallback")));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_fallback_chain_primary_pass_skips_secondary_and_template() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v05_primary_pass_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let mut engine = NeuralRuntime::new(&test_dir).expect("init runtime");
+        let stage = demo_cells::optimizer_stage();
+        let live_v1 = engine
+            .ensure_cell_source(&stage.intent, &stage.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("seed live v1");
+
+        let req = MetaSolveRequest {
+            target: FailureContext {
+                cell_id: live_v1.id.clone(),
+                role: "optimizer".to_string(),
+                current_version: 1,
+                panic_count: 1,
+                failure_count: 1,
+                avg_c_abi_us: 20.0,
+                failure_examples: vec![],
+            },
+            intent_description: stage.intent.clone(),
+            signature: stage.signature.clone(),
+            latency_budget_us: 500.0,
+            test_inputs: vec![Signal::new(Intent::Optimization, "test_case", 0.75, "test")],
+        };
+
+        let secondary_called = Arc::new(AtomicBool::new(false));
+        let sec_flag = Arc::clone(&secondary_called);
+
+        let good_primary = r#"pub fn cell_logic(input: &str, _prior_failures: usize, c: f64) -> (String, f64, u8) {
+    (format!("{input} | [optimizer:primary_ok]"), (c + 0.05).clamp(0.0, 1.0), 3)
+}"#;
+
+        let res = run_meta_fallback_chain_with_providers(
+            &mut engine,
+            &req,
+            |_| Ok(good_primary.to_string()),
+            Some(move |_: &MetaSolveRequest| {
+                sec_flag.store(true, Ordering::SeqCst);
+                Ok(good_primary.to_string())
+            }),
+        )
+        .expect("primary chain");
+
+        assert_eq!(res.winning_source, Some(GeneratorSource::PrimaryLlm));
+        assert_eq!(res.attempted_sources, vec![GeneratorSource::PrimaryLlm]);
+        assert!(
+            !secondary_called.load(Ordering::SeqCst),
+            "SecondaryLlm must NOT be called when PrimaryLlm passes shadow_test"
+        );
+        assert!(matches!(res.outcome, HotSwapOutcome::Swapped { .. }));
+        assert!(engine
+            .bus
+            .traces()
+            .iter()
+            .any(|t| t.action.contains("meta_hot_swap") && t.action.contains("source=local_llm")));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

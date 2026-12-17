@@ -43,6 +43,14 @@ pub struct CellObservability {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct GeneratorSourceCounts {
+    pub local_llm: usize,
+    pub secondary_llm: usize,
+    pub template_fallback: usize,
+    pub legacy: usize,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TraceSummary {
     pub total_traces: usize,
     pub panic_count: usize,
@@ -50,6 +58,7 @@ pub struct TraceSummary {
     pub meta_rollback_count: usize,
     pub synthetic_rollback_count: usize,
     pub probation_rollback_count: usize,
+    pub generator_sources: GeneratorSourceCounts,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +167,12 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
         }
         if t.action.contains("meta_hot_swap") {
             trace_summary.hot_swap_count += 1;
+            match extract_source_tag(&t.action) {
+                Some("local_llm") => trace_summary.generator_sources.local_llm += 1,
+                Some("secondary_llm") => trace_summary.generator_sources.secondary_llm += 1,
+                Some("template_fallback") => trace_summary.generator_sources.template_fallback += 1,
+                _ => trace_summary.generator_sources.legacy += 1,
+            }
         }
         if t.action.contains("meta_rollback_synthetic")
             || (t.action.contains("meta_rollback") && t.action.contains("[synthetic_test]"))
@@ -330,10 +345,15 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
     if sr > 0 {
         out.push_str(&format!("   meta_rollback_synthetic : {}\n", sr));
     }
+    let gs = &snap.trace_summary.generator_sources;
     out.push_str(&format!(
-        "   probation_auto_rollback : {}\n   shadow_pass_rate        : {}\n\n",
+        "   probation_auto_rollback : {}\n   shadow_pass_rate        : {}\n   generator_sources       : local_llm={}, secondary_llm={}, template_fallback={} (legacy={})\n\n",
         snap.trace_summary.probation_rollback_count,
-        shadow_pass_rate
+        shadow_pass_rate,
+        gs.local_llm,
+        gs.secondary_llm,
+        gs.template_fallback,
+        gs.legacy
     ));
 
     // Section 3: DAG routing view
@@ -394,6 +414,21 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
 pub fn inspect_dir(base_dir: &Path, recent_limit: usize) -> Result<String, String> {
     let snap = load_snapshot(base_dir)?;
     Ok(render_report(&snap, recent_limit))
+}
+
+/// Extracts `source=<value>` from a `meta_hot_swap` action string (e.g. `meta_hot_swap(v1->v2,source=local_llm)`).
+pub fn extract_source_tag(action: &str) -> Option<&str> {
+    let idx = action.find("source=")?;
+    let rest = &action[idx + "source=".len()..];
+    let end = rest
+        .find(|c: char| c == ')' || c == ',' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let tag = &rest[..end];
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
 }
 
 /// Compact formatter for sorted archived version numbers:
@@ -691,6 +726,44 @@ mod tests {
         assert!(report.contains("meta_rollback_synthetic : 2"));
         // Synthetic rollbacks must NOT reduce shadow_pass_rate (remains 100.0% for 2/2 real swaps).
         assert!(report.contains("shadow_pass_rate        : 100.0% (2 hot_swap / (2 + 0) total attempts)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_observe_generator_sources_counts_and_legacy_compatibility() {
+        let dir = std::env::temp_dir().join(format!(
+            "neural_invoke_observe_sources_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let traces_jsonl = [
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v1->v2,source=local_llm)","confidence_delta":0.10,"timestamp_us":1}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v2->v3,source=local_llm)","confidence_delta":0.10,"timestamp_us":2}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v3->v4,source=secondary_llm)","confidence_delta":0.10,"timestamp_us":3}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v4->v5,source=template_fallback)","confidence_delta":0.10,"timestamp_us":4}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v5->v6)","confidence_delta":0.10,"timestamp_us":5}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v6->v7)","confidence_delta":0.10,"timestamp_us":6}"#,
+        ]
+        .join("\n");
+        fs::write(dir.join(TRACES_FILENAME), traces_jsonl).unwrap();
+
+        let snap = load_snapshot(&dir).expect("load generator sources fixture");
+        let gs = &snap.trace_summary.generator_sources;
+        assert_eq!(gs.local_llm, 2);
+        assert_eq!(gs.secondary_llm, 1);
+        assert_eq!(gs.template_fallback, 1);
+        assert_eq!(gs.legacy, 2);
+
+        let report = render_report(&snap, 5);
+        assert!(
+            report.contains(
+                "generator_sources       : local_llm=2, secondary_llm=1, template_fallback=1 (legacy=2)"
+            ),
+            "unexpected generator_sources line:\n{report}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

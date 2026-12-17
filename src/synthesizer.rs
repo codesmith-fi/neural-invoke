@@ -8,6 +8,49 @@ use std::time::Duration;
 pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "local-model";
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
+pub const SECONDARY_LLM_ENDPOINT_ENV: &str = "NEURAL_SECONDARY_LLM_ENDPOINT";
+pub const SECONDARY_LLM_MODEL_ENV: &str = "NEURAL_SECONDARY_LLM_MODEL";
+
+/// Identifies which generator in the sequential Cold Path fallback chain produced a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeneratorSource {
+    PrimaryLlm,
+    SecondaryLlm,
+    TemplateFallback,
+}
+
+impl GeneratorSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GeneratorSource::PrimaryLlm => "local_llm",
+            GeneratorSource::SecondaryLlm => "secondary_llm",
+            GeneratorSource::TemplateFallback => "template_fallback",
+        }
+    }
+}
+
+/// Optional secondary LLM configuration loaded from environment variables.
+#[derive(Debug, Clone)]
+pub struct SecondaryLlmConfig {
+    pub endpoint: String,
+    pub model: String,
+}
+
+impl SecondaryLlmConfig {
+    pub fn from_env() -> Option<Self> {
+        let endpoint = std::env::var(SECONDARY_LLM_ENDPOINT_ENV).ok()?;
+        let endpoint = endpoint.trim().to_string();
+        if endpoint.is_empty() {
+            return None;
+        }
+        let model = std::env::var(SECONDARY_LLM_MODEL_ENV)
+            .ok()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        Some(Self { endpoint, model })
+    }
+}
 
 /// Strict C-ABI cell synthesis system prompt (wrapped by host `neural_exec` harness).
 pub const CELL_SYSTEM_PROMPT: &str = "\
