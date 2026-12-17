@@ -60,7 +60,7 @@ void GravityHudLayer::buildButtons() {
                        thengine::Color(255, 200, 90, 255)});
   m_buttons.push_back({"clear", "CLEAR [C]", 609.0f, y, 116.0f, h,
                        thengine::Color(160, 180, 210, 255)});
-  m_buttons.push_back({"reset", "RESET [R]", 737.0f, y, 116.0f, h,
+  m_buttons.push_back({"reset", "RESET [F1/R]", 737.0f, y, 134.0f, h,
                        thengine::Color(100, 255, 185, 255)});
 }
 
@@ -306,8 +306,8 @@ void GravityHudLayer::render() {
 
   // Click hint on bottom right
   m_game->m_spriteBatch->drawString(
-      m_game->m_smallFont, "Click space to drop Gravity Well  |  [B] Bloom",
-      thengine::Vector2(875.0f, winH - 22.0f),
+      m_game->m_smallFont, "Click space to drop Gravity Well | [B] Bloom",
+      thengine::Vector2(886.0f, winH - 22.0f),
       thengine::Color(140, 170, 200, 200));
 
   m_game->m_spriteBatch->end();

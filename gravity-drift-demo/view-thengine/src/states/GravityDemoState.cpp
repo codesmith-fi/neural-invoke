@@ -52,6 +52,9 @@ bool GravityDemoState::update(float deltaTime) {
     sim.setAttractMode(false);
     sim.injectWellAuto();
   }
+  if (thengine::Input::isKeyJustPressed(thengine::Key::F1)) {
+    sim.reset(true);
+  }
   if (thengine::Input::isKeyJustPressed(thengine::Key::R)) {
     sim.reset(sim.snapshot().attractMode);
   }

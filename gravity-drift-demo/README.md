@@ -74,6 +74,6 @@ cargo run --release --bin gravity-drift-cli
 | Attract / Interaktiivinen tila | `A` tai **ATTRACT** -nappi |
 | Tauko / Jatka | `P` tai **PAUSE** -nappi |
 | Tyhjennä painovoimakaivot | `C` tai **CLEAR** -nappi |
-| Aloita alusta (`v1`) | `R` tai **RESET** -nappi |
+| Aloita alusta (`v1` / alkutilanne) | `F1`, `R` tai **RESET** -nappi |
 | Bloom päälle / pois | `B` |
 | Lopeta | `Esc` |

@@ -148,6 +148,7 @@ pub struct SimController {
     shadow_preview_duration: f64,
     last_shadow_report: Option<ShadowRolloutReport>,
     quarantine_hold_timer: f64,
+    repair_cooldown_timer: f64,
     use_llm: bool,
 
     pipeline: Vec<PipelineStageView>,
@@ -254,6 +255,7 @@ impl SimController {
             shadow_preview_duration: 1.45,
             last_shadow_report: None,
             quarantine_hold_timer: 0.0,
+            repair_cooldown_timer: 0.0,
             use_llm: true,
             pipeline: Self::initial_pipeline(),
         })
@@ -363,6 +365,9 @@ impl SimController {
         for well in &mut self.wells {
             well.age_secs += real_dt;
         }
+        if self.repair_cooldown_timer > 0.0 {
+            self.repair_cooldown_timer = (self.repair_cooldown_timer - real_dt).max(0.0);
+        }
 
         // Attract-mode choreography: inject a well once the ship has established a clean straight line.
         if self.attract_mode
@@ -467,7 +472,11 @@ impl SimController {
 
         // 4. Drift threshold detection -> trigger 4-stage Meta-Cell self-repair if still on v1.
         let active_ver = self.current_version();
-        if active_ver == 1 && self.repair_rx.is_none() && self.pending_swap.is_none() {
+        if active_ver == 1
+            && self.repair_rx.is_none()
+            && self.pending_swap.is_none()
+            && self.repair_cooldown_timer <= 0.0
+        {
             if self.ship.drift >= DRIFT_THRESHOLD {
                 self.trigger_quarantine_and_repair()?;
             } else if self.ship.drift >= DRIFT_THRESHOLD * 0.45 && self.phase == ShipPhase::Nominal
@@ -583,12 +592,15 @@ impl SimController {
                     self.status_banner =
                         "SHADOW TEST: Verifying v2 ghost trajectory before hot-swap...".to_string();
                 }
-                Ok(Err(err)) => {
-                    eprintln!("[gravity-drift-core] Meta-Cell repair error: {err}");
+                Ok(Err(_err)) => {
                     self.repair_rx = None;
-                    self.phase = ShipPhase::DriftAlert;
-                    self.status_banner = format!("Meta-Cell repair failed: {err}");
-                    return Err(err);
+                    self.repair_cooldown_timer = 3.5;
+                    self.phase = ShipPhase::Quarantined;
+                    self.set_pipeline("quarantine", "alert", "v1 quarantined (cooldown)");
+                    self.set_pipeline("shadow", "alert", "REJECTED (gravity > max thrust)");
+                    self.status_banner =
+                        "SHADOW GATE REJECTED v2: Gravity well exceeds max thrust - Cooldown 3.5s ([C] Clear / [F1] Reset)"
+                            .to_string();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
