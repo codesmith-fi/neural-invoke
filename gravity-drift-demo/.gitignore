@@ -1,0 +1,5 @@
+/build*/
+/core/target/
+/view-thengine/build*/
+.gravity_drift_runtime/
+.gravity_drift_cli_runtime/

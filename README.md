@@ -112,6 +112,21 @@ cargo run --release -- --gui        # Live dashboard at http://127.0.0.1:8090
 cargo run --release -- --reset      # Terminal run (6 rounds x 3 backends)
 ```
 
+### 7. Interactive Game-Like Demo (`gravity-drift-demo/` — Unexpected Gravity Drift)
+
+A native demo in [`gravity-drift-demo/`](gravity-drift-demo/README.md) pairs a 3D-compatible Rust physics + `neural-invoke` core (`libgravity_drift_core.so`) with a C++20 / SDL3 GPU View powered by [`thengine`](https://github.com/codesmith-fi/thengine) (`WarpGrid`, `VectorBatch`, `PostProcessBloom`, `GameStateManager`).
+
+Build the entire project (Rust runtime, `neural-api-demo`, and `gravity-drift-demo` — fetching `thengine` automatically via `FetchContent`), run all tests, and launch the demo:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+cd build/gravity-drift-demo/view-thengine && ./gravity-drift-demo
+```
+
+*(System `SDL3` + `SDL3_image` are auto-detected if installed; pass `-DTHENGINE_DIR=/path/to/thengine` to use a local `thengine` checkout instead of `FetchContent`.)*
+
 ---
 
 ## Project Structure
@@ -119,8 +134,10 @@ cargo run --release -- --reset      # Terminal run (6 rounds x 3 backends)
 ```text
 .
 ├── Cargo.toml           # Dependencies: libloading, serde, serde_json, sha2, ureq
+├── CMakeLists.txt       # Umbrella CMake build (Rust core + demos + FetchContent thengine)
 ├── SPEC.md              # Technical specification
 ├── neural-api-demo/     # Standalone 1-Intent -> 3 evolving backends demo + live GUI
+├── gravity-drift-demo/  # Interactive "Unexpected Gravity Drift" demo (Rust C-ABI core + thengine C++20 View)
 └── src/
     ├── lib.rs           # NeuralRuntime orchestrator & error classification
     ├── runtime.rs       # NativeRuntime, in-memory Library cache & -3 buffer protocol

@@ -1,5 +1,6 @@
-# Rust / Cargo build artifacts
+# Rust / Cargo & CMake build artifacts
 /target/
+/build*/
 **/*.rs.bk
 *.pdb
 

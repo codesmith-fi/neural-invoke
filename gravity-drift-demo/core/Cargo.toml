@@ -1,0 +1,18 @@
+[package]
+name = "gravity-drift-core"
+version = "0.1.0"
+edition = "2021"
+description = "3D-compatible physics simulation and neural-invoke Meta-Cell controller for Unexpected Gravity Drift"
+
+[lib]
+name = "gravity_drift_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gravity-drift-cli"
+path = "src/main.rs"
+
+[dependencies]
+neural-invoke = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
