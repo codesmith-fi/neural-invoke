@@ -1,7 +1,10 @@
 use crate::memory::{CellRecord, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
 use crate::signal::{now_us, Intent, Signal, Trace};
-use crate::synthesizer::{strip_markdown_fences, DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL};
+use crate::synthesizer::{
+    build_meta_user_prompt, strip_markdown_fences, DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL,
+    META_CELL_SYSTEM_PROMPT,
+};
 use crate::NeuralRuntime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,6 +21,50 @@ pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
 pub const META_GUARD_FILENAME: &str = "meta_guard.json";
 pub const MAX_REPLAY_REGRESSIONS: usize = 5;
 pub const REPLAY_EDGE_LONG_LEN: usize = 2048;
+pub const DEFAULT_FAILURE_FEEDBACK_ITEMS: usize = 3;
+pub const MAX_FAILURE_FEEDBACK_CHARS: usize = 160;
+
+/// Summarizes up to `max_items` most recent `meta_rollback` or `-99` panic events strictly for
+/// `cell_id` from `traces.jsonl` history, truncating each entry to `MAX_FAILURE_FEEDBACK_CHARS`
+/// (~160 chars). Returns an empty string if the cell has no matching failure traces.
+pub fn summarize_recent_failures(traces: &[Trace], cell_id: &str, max_items: usize) -> String {
+    if max_items == 0 {
+        return String::new();
+    }
+
+    let mut matching: Vec<&str> = traces
+        .iter()
+        .rev()
+        .filter(|t| {
+            t.cell_id == cell_id
+                && (t.action.contains("meta_rollback")
+                    || t.action.contains("-99")
+                    || t.action.contains("panic"))
+        })
+        .take(max_items)
+        .map(|t| t.action.as_str())
+        .collect();
+
+    if matching.is_empty() {
+        return String::new();
+    }
+
+    matching.reverse();
+    matching
+        .into_iter()
+        .map(|msg| format!("- {}", truncate_chars(msg, MAX_FAILURE_FEEDBACK_CHARS)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 /// Builds a shadow-test replay input suite for `cell_id` from historical `SignalBus` traces:
 /// 1. Regression inputs: up to 5 most recent failing traces (`delta < 0` or `-99` panic) for `cell_id`.
@@ -568,10 +615,38 @@ pub fn synthesize_cell_logic(
     model: Option<&str>,
     allow_fallback: bool,
 ) -> Result<(String, bool), String> {
+    synthesize_cell_logic_with_traces(req, &[], endpoint, model, allow_fallback)
+}
+
+/// Same as `synthesize_cell_logic`, additionally injecting cell-specific `meta_rollback` and `-99`
+/// panic feedback from `traces.jsonl` history into the Meta-Cell user prompt.
+pub fn synthesize_cell_logic_with_traces(
+    req: &MetaSolveRequest,
+    traces: &[Trace],
+    endpoint: Option<&str>,
+    model: Option<&str>,
+    allow_fallback: bool,
+) -> Result<(String, bool), String> {
     let url = endpoint.unwrap_or(DEFAULT_LLM_ENDPOINT);
     let model_name = model.unwrap_or(DEFAULT_MODEL);
 
-    match request_llm_cell_logic(req, url, model_name) {
+    let failure_feedback = if !traces.is_empty() {
+        summarize_recent_failures(traces, &req.target.cell_id, DEFAULT_FAILURE_FEEDBACK_ITEMS)
+    } else {
+        let synthetic: Vec<Trace> = req
+            .target
+            .failure_examples
+            .iter()
+            .map(|ex| Trace::new(&req.target.cell_id, ex.as_str(), -0.40))
+            .collect();
+        summarize_recent_failures(
+            &synthetic,
+            &req.target.cell_id,
+            DEFAULT_FAILURE_FEEDBACK_ITEMS,
+        )
+    };
+
+    match request_llm_cell_logic(req, &failure_feedback, url, model_name) {
         Ok(code) => {
             if validate_llm_output(&code).is_ok() {
                 return Ok((code, false));
@@ -622,32 +697,21 @@ struct MetaChatChoiceMessage {
 
 fn request_llm_cell_logic(
     req: &MetaSolveRequest,
+    failure_feedback: &str,
     endpoint: &str,
     model: &str,
 ) -> Result<String, String> {
-    let system_prompt = "\
-You are the neural-invoke v0.3c Meta-Cell synthesizer.
-Output ONLY pure, safe Rust code defining:
-`pub fn cell_logic(input: &str, prior_failures: usize, current_confidence: f64) -> (String, f64, u8)`
-
-Strict rules:
-1. NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::net`, `std::process`, `std::env`, `std::thread`, `include_str!`, or `include_bytes!`.
-2. Return `(new_payload, new_confidence, intent_code)` where `intent_code` is:
-   0 = Query, 1 = Synthesis, 2 = Correction, 3 = Optimization.
-3. Never panic (no `.unwrap()` on fallible inputs, no out-of-bounds indexing).
-4. Keep execution ultra-fast (sub-microsecond pure computation).";
-
-    let user_prompt = format!(
-        "Target cell: {} (role={}, version=v{})\nIntent: {}\nPanics: {}, Failures: {}, Avg C-ABI: {:.2} us\nFailure examples: {:?}\nLatency budget: {:.2} us\n\nGenerate an improved `pub fn cell_logic`.",
-        req.target.cell_id,
-        req.target.role,
+    let user_prompt = build_meta_user_prompt(
+        &req.target.cell_id,
+        &req.target.role,
         req.target.current_version,
-        req.intent_description,
+        &req.intent_description,
+        &req.signature,
         req.target.panic_count,
         req.target.failure_count,
         req.target.avg_c_abi_us,
-        req.target.failure_examples,
-        req.latency_budget_us
+        req.latency_budget_us,
+        failure_feedback,
     );
 
     let payload = MetaChatRequest {
@@ -655,7 +719,7 @@ Strict rules:
         messages: vec![
             MetaChatMessage {
                 role: "system",
-                content: system_prompt.to_string(),
+                content: META_CELL_SYSTEM_PROMPT.to_string(),
             },
             MetaChatMessage {
                 role: "user",
@@ -1561,5 +1625,44 @@ pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) { (input.t
         assert!(suite
             .iter()
             .any(|s| s.payload.len() >= REPLAY_EDGE_LONG_LEN));
+    }
+
+    #[test]
+    fn test_summarize_recent_failures_filters_limits_and_truncates() {
+        let long_msg = format!(
+            "probe:meta_rollback(kept=v4,rejected=v5): {}",
+            "X".repeat(250)
+        );
+        let traces = vec![
+            Trace::new("other_cell", "other:panic(-99): must be ignored", -0.40),
+            Trace::new("target_cell", "probe:tuned_ok", 0.05),
+            Trace::new("target_cell", "probe:meta_hot_swap(v1->v2)", 0.10),
+            Trace::new("target_cell", "probe:panic(-99): first panic", -0.40),
+            Trace::new("target_cell", "probe:meta_rollback(kept=v2,rejected=v3): fail 2", -0.05),
+            Trace::new("target_cell", "probe:panic(-99): third panic", -0.40),
+            Trace::new("target_cell", long_msg, -0.05),
+        ];
+
+        // Strictly filters by cell_id, picks only -99/panic & meta_rollback, caps at 3 most recent.
+        let summary = summarize_recent_failures(&traces, "target_cell", 3);
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(!summary.contains("must be ignored"));
+        assert!(!summary.contains("tuned_ok"));
+        assert!(!summary.contains("meta_hot_swap"));
+        assert!(!summary.contains("first panic")); // dropped by max_items=3
+        assert!(lines[0].contains("fail 2"));
+        assert!(lines[1].contains("third panic"));
+        assert!(lines[2].ends_with('…'));
+        // Each line is "- " (2 chars) + truncated action (<= MAX_FAILURE_FEEDBACK_CHARS).
+        assert!(lines[2].chars().count() <= MAX_FAILURE_FEEDBACK_CHARS + 2);
+
+        // Clean history or unknown cell_id returns empty string (no empty prompt section).
+        let clean = vec![
+            Trace::new("target_cell", "probe:tuned_ok", 0.05),
+            Trace::new("target_cell", "probe:meta_hot_swap(v1->v2)", 0.10),
+        ];
+        assert!(summarize_recent_failures(&clean, "target_cell", 3).is_empty());
+        assert!(summarize_recent_failures(&traces, "unknown_cell", 3).is_empty());
     }
 }

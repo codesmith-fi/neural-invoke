@@ -9,6 +9,102 @@ pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completion
 pub const DEFAULT_MODEL: &str = "local-model";
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
 
+/// Strict C-ABI cell synthesis system prompt (wrapped by host `neural_exec` harness).
+pub const CELL_SYSTEM_PROMPT: &str = "\
+You are the neural-invoke Rust code synthesis engine targeting a strict C-ABI harness (`neural_exec`).
+Output ONLY valid, compilable Rust source code for `src/cell.rs` with zero prose, markdown commentary, or explanations.
+
+Mandatory contract:
+1. Export exactly: `pub fn run(input: serde_json::Value) -> Result<serde_json::Value, String>`
+2. Bounds & input safety: ALWAYS check slice/array lengths and use `.get(...)` instead of direct indexing to prevent `index out of bounds` panics; guard division by zero and never call `.unwrap()` on fallible inputs.
+3. Strict forbidden list: NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::io`, `std::net`, `std::process`, `std::env`, `std::thread`, `std::alloc`, `Box::leak`, `include_str!`, or `include_bytes!`.
+4. Dependencies: ONLY Rust `std`, `serde` (with `derive`), and `serde_json`. No external dependencies.";
+
+/// Strict C-ABI Meta-Cell system prompt for pure `cell_logic` synthesis.
+pub const META_CELL_SYSTEM_PROMPT: &str = "\
+You are the neural-invoke Meta-Cell Rust synthesizer targeting a strict C-ABI harness (`neural_exec`).
+Output ONLY valid, compilable Rust code with zero prose or explanations.
+
+Mandatory contract:
+1. Export exactly:
+   `pub fn cell_logic(input: &str, prior_failures: usize, current_confidence: f64) -> (String, f64, u8)`
+   where `u8` maps to Intent: `0 = Query`, `1 = Synthesis`, `2 = Correction`, `3 = Optimization`.
+2. Bounds & input safety: ALWAYS check input/slice lengths (`is_empty()`, `.get(...)`) to prevent `index out of bounds` panics; handle empty strings, long strings, and NaN/Inf floats safely; never `.unwrap()`.
+3. Strict forbidden list: NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::io`, `std::net`, `std::process`, `std::env`, `std::thread`, `std::alloc`, `Box::leak`, `include_str!`, `include_bytes!`, or any external dependencies.
+4. Keep execution pure and sub-microsecond.";
+
+/// Builds the structured user prompt for standard cell synthesis, including
+/// `Previous failures to avoid:` only when `failure_feedback` is non-empty.
+pub fn build_cell_user_prompt(req: &SynthesisRequest<'_>, failure_feedback: &str) -> String {
+    let mut user_prompt = format!(
+        "Task:\n  Intent: {}\n  Signature: {}\n  Expected function: pub fn run(input: serde_json::Value) -> Result<serde_json::Value, String>\n",
+        req.intent.trim(),
+        req.signature.trim()
+    );
+
+    if let Some(prev) = req.previous_source {
+        user_prompt.push_str("\nPreviously failing `src/cell.rs`:\n```rust\n");
+        user_prompt.push_str(prev);
+        user_prompt.push_str("\n```\n");
+    }
+
+    if !req.error_history.is_empty() {
+        user_prompt.push_str("\nRecent error history (newest last):\n");
+        for (idx, err) in req.error_history.iter().enumerate() {
+            user_prompt.push_str(&format!(
+                "{}. phase={:?}, code={}, message={}\n",
+                idx + 1,
+                err.phase,
+                err.code,
+                err.message
+            ));
+            if let Some(sample) = &err.input_sample {
+                user_prompt.push_str(&format!("   input_sample={sample}\n"));
+            }
+        }
+    }
+
+    let fb = failure_feedback.trim();
+    if !fb.is_empty() {
+        user_prompt.push_str("\nPrevious failures to avoid:\n");
+        user_prompt.push_str(fb);
+        user_prompt.push('\n');
+    }
+
+    user_prompt.push_str("\nOutput ONLY the complete compilable Rust source for `src/cell.rs`.\n");
+    user_prompt
+}
+
+/// Builds the structured user prompt for Meta-Cell `cell_logic` synthesis, including
+/// `Previous failures to avoid:` only when `failure_feedback` is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_meta_user_prompt(
+    cell_id: &str,
+    role: &str,
+    current_version: u32,
+    intent_description: &str,
+    signature: &str,
+    panic_count: usize,
+    failure_count: usize,
+    avg_c_abi_us: f64,
+    latency_budget_us: f64,
+    failure_feedback: &str,
+) -> String {
+    let mut prompt = format!(
+        "Task:\n  Intent: {intent_description}\n  Signature: {signature}\n  Expected function: pub fn cell_logic(input: &str, prior_failures: usize, current_confidence: f64) -> (String, f64, u8)\n\nCell context:\n  cell_id: {cell_id}\n  role: {role}\n  current_version: v{current_version}\n  panics: {panic_count}, failures: {failure_count}, avg_c_abi_us: {avg_c_abi_us:.2}, budget_us: {latency_budget_us:.2}\n"
+    );
+
+    let fb = failure_feedback.trim();
+    if !fb.is_empty() {
+        prompt.push_str("\nPrevious failures to avoid:\n");
+        prompt.push_str(fb);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("\nOutput ONLY the compilable Rust code for `pub fn cell_logic`.\n");
+    prompt
+}
+
 const FFI_HARNESS_RS: &str = r#"#[forbid(unsafe_code)]
 mod cell;
 
@@ -269,55 +365,14 @@ impl Synthesizer {
 
     /// Requests safe Rust cell source (`src/cell.rs`) from the local OpenAI-compatible LLM.
     pub fn synthesize_source(&self, req: &SynthesisRequest<'_>) -> Result<String, String> {
-        let system_prompt = "\
-You are a Rust code synthesis engine for neural-invoke.
-Generate ONLY valid, safe Rust source code for `src/cell.rs` (no prose, no explanations).
-
-Mandatory requirements:
-1. Export exactly this function signature:
-   `pub fn run(input: serde_json::Value) -> Result<serde_json::Value, String>`
-2. `#![forbid(unsafe_code)]` is enforced by the host harness. Never use `unsafe`.
-3. Allowed crates ONLY: Rust `std`, `serde` (with `derive`), and `serde_json`. Do NOT import any other external crates.
-4. Handle edge cases gracefully by returning `Err(String)` rather than panicking (`unwrap`, out-of-bounds indexing, division by zero).
-5. Do not perform network I/O or filesystem writes unless explicitly required by the intent.";
-
-        let mut user_prompt = format!(
-            "Intent: {}\nSignature: {}\n",
-            req.intent.trim(),
-            req.signature.trim()
-        );
-
-        if let Some(prev) = req.previous_source {
-            user_prompt.push_str("\nPreviously failing `src/cell.rs`:\n```rust\n");
-            user_prompt.push_str(prev);
-            user_prompt.push_str("\n```\n");
-        }
-
-        if !req.error_history.is_empty() {
-            user_prompt.push_str("\nRecent error history (newest last):\n");
-            for (idx, err) in req.error_history.iter().enumerate() {
-                user_prompt.push_str(&format!(
-                    "{}. phase={:?}, code={}, message={}\n",
-                    idx + 1,
-                    err.phase,
-                    err.code,
-                    err.message
-                ));
-                if let Some(sample) = &err.input_sample {
-                    user_prompt.push_str(&format!("   input_sample={sample}\n"));
-                }
-            }
-            user_prompt.push_str(
-                "\nFix the root cause of the failure(s) above and output the complete corrected `src/cell.rs`.\n",
-            );
-        }
+        let user_prompt = build_cell_user_prompt(req, "");
 
         let payload = ChatRequest {
             model: &self.model,
             messages: vec![
                 ChatMessage {
                     role: "system",
-                    content: system_prompt.to_string(),
+                    content: CELL_SYSTEM_PROMPT.to_string(),
                 },
                 ChatMessage {
                     role: "user",
@@ -505,4 +560,58 @@ pub fn strip_markdown_fences(raw: &str) -> String {
         return rest.trim().to_string();
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prompt_templates_and_conditional_failure_feedback() {
+        // System prompts enforce C-ABI contract, bounds checks, and forbidden list.
+        for sys in [CELL_SYSTEM_PROMPT, META_CELL_SYSTEM_PROMPT] {
+            assert!(sys.contains("neural_exec"));
+            assert!(sys.contains("index out of bounds"));
+            assert!(sys.contains("std::io"));
+            assert!(sys.contains("Box::leak"));
+            assert!(sys.contains("std::alloc"));
+            assert!(sys.contains("unsafe"));
+            assert!(sys.contains("ONLY valid, compilable Rust"));
+        }
+        assert!(CELL_SYSTEM_PROMPT.contains("pub fn run(input: serde_json::Value)"));
+        assert!(META_CELL_SYSTEM_PROMPT.contains("pub fn cell_logic(input: &str"));
+
+        // User prompt omits `Previous failures to avoid:` when feedback is empty.
+        let prompt_clean = build_meta_user_prompt(
+            "cell_123",
+            "optimizer",
+            2,
+            "Optimize payload safely",
+            "Signal -> Signal",
+            0,
+            0,
+            12.5,
+            500.0,
+            "",
+        );
+        assert!(prompt_clean.contains("Optimize payload safely"));
+        assert!(prompt_clean.contains("pub fn cell_logic"));
+        assert!(!prompt_clean.contains("Previous failures to avoid:"));
+
+        // User prompt includes `Previous failures to avoid:` when feedback is provided.
+        let prompt_with_fb = build_meta_user_prompt(
+            "cell_123",
+            "optimizer",
+            2,
+            "Optimize payload safely",
+            "Signal -> Signal",
+            1,
+            2,
+            12.5,
+            500.0,
+            "- optimizer:panic(-99): index out of bounds",
+        );
+        assert!(prompt_with_fb.contains("Previous failures to avoid:"));
+        assert!(prompt_with_fb.contains("index out of bounds"));
+    }
 }
