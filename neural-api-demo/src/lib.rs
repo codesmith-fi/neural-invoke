@@ -467,7 +467,10 @@ impl DemoSession {
                 .map_err(|e| format!("Failed to reset {}: {e}", runtime_dir.display()))?;
         }
         ensure_offline_cargo_lock(&runtime_dir);
-        let mut engine = NeuralRuntime::new(&runtime_dir)?;
+        // Let SignalBus capture -99 panics immediately so our Meta-Cell pipeline drives the
+        // live `local_llm` -> `secondary_llm` -> `template_fallback` repair cleanly in one step.
+        let mut engine = NeuralRuntime::new(&runtime_dir)?
+            .with_endpoint("http://127.0.0.1:1/v1/chat/completions");
         let stage = normalizer_stage();
         let seeded = seed_naive_v1_cell(&mut engine)?;
         let cell_id = seeded.id.clone();
@@ -835,183 +838,209 @@ impl DemoSession {
             test_inputs: self.observed_inputs.clone(),
         };
 
-        let mut candidates: Vec<(GeneratorSource, Result<String, String>)> = Vec::new();
-        let primary_res = synthesize_cell_logic_with_traces(
-            &meta_req,
-            self.engine.bus.traces(),
-            None,
-            None,
-            false,
-        )
-        .map(|(code, _)| code);
-        candidates.push((GeneratorSource::PrimaryLlm, primary_res));
-
+        let mut sources: Vec<(GeneratorSource, Option<String>, Option<String>)> =
+            vec![(GeneratorSource::PrimaryLlm, None, None)];
         if let Some(sec) = SecondaryLlmConfig::from_env() {
-            let sec_res = synthesize_cell_logic_with_traces(
-                &meta_req,
-                self.engine.bus.traces(),
-                Some(&sec.endpoint),
-                Some(&sec.model),
-                false,
-            )
-            .map(|(code, _)| code);
-            candidates.push((GeneratorSource::SecondaryLlm, sec_res));
+            sources.push((
+                GeneratorSource::SecondaryLlm,
+                Some(sec.endpoint),
+                Some(sec.model),
+            ));
         }
-
-        candidates.push((
-            GeneratorSource::TemplateFallback,
-            Ok(RESILIENT_NORMALIZER_LOGIC.to_string()),
-        ));
+        sources.push((GeneratorSource::TemplateFallback, None, None));
 
         let mut next_ver = next_fresh_version(&self.engine, &cell_id, live_ver);
-        for (source, code_res) in candidates {
-            let Ok(code) = code_res else {
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] skipped (endpoint unavailable or error)",
-                        source.as_str()
-                    );
-                }
-                self.push_event(
-                    round,
-                    backend,
-                    "info",
-                    format!("{} ohitettu (ei saatavilla)", source.as_str()),
-                    Some(source.as_str().to_string()),
+        for (source, ep, mdl) in sources {
+            let max_attempts = match source {
+                GeneratorSource::TemplateFallback => 1,
+                _ => 2,
+            };
+            let mut attempt_req = meta_req.clone();
+
+            for attempt in 1..=max_attempts {
+                let code = match source {
+                    GeneratorSource::TemplateFallback => RESILIENT_NORMALIZER_LOGIC.to_string(),
+                    _ => match synthesize_cell_logic_with_traces(
+                        &attempt_req,
+                        self.engine.bus.traces(),
+                        ep.as_deref(),
+                        mdl.as_deref(),
+                        false,
+                    ) {
+                        Ok((c, _)) => c,
+                        Err(_) => {
+                            if verbose {
+                                println!(
+                                    "    [Meta-Cell {:<17}] skipped (endpoint unavailable or error)",
+                                    source.as_str()
+                                );
+                            }
+                            self.push_event(
+                                round,
+                                backend,
+                                "info",
+                                format!("{} ohitettu (ei saatavilla)", source.as_str()),
+                                Some(source.as_str().to_string()),
+                            );
+                            on_update(&self.state);
+                            break;
+                        }
+                    },
+                };
+
+                self.set_pipeline_step(
+                    "synth",
+                    "done",
+                    format!("Lähde: {} (#{attempt})", source.as_str()),
+                    None,
                 );
+                self.set_pipeline_step("validate", "active", "Staattinen turvatarkistus...", None);
                 on_update(&self.state);
-                continue;
-            };
-
-            self.set_pipeline_step("synth", "done", format!("Lähde: {}", source.as_str()), None);
-            self.set_pipeline_step("validate", "active", "Staattinen turvatarkistus...", None);
-            on_update(&self.state);
-            if ui_pacing {
-                thread::sleep(Duration::from_millis(180));
-            }
-
-            if let Err(e) = validate_llm_output(&code) {
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] rejected by static validator: {e}",
-                        source.as_str()
-                    );
+                if ui_pacing {
+                    thread::sleep(Duration::from_millis(180));
                 }
-                continue;
-            }
 
-            let ver = next_ver;
-            next_ver = next_fresh_version(&self.engine, &cell_id, ver);
-            let Ok((so, src)) = wrap_and_compile(&self.engine, &cell_id, NORMALIZER_ROLE, ver, &code)
-            else {
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] compile failed for v{ver}",
-                        source.as_str()
-                    );
+                if let Err(e) = validate_llm_output(&code) {
+                    if verbose {
+                        println!(
+                            "    [Meta-Cell {:<17}] attempt {attempt} rejected by static validator: {e}",
+                            source.as_str()
+                        );
+                    }
+                    attempt_req
+                        .target
+                        .failure_examples
+                        .push(format!("Static validator rejected previous code: {e}"));
+                    continue;
                 }
-                continue;
-            };
 
-            self.set_pipeline_step("validate", "done", format!("OK → käännetty v{ver}.so"), None);
-            self.set_pipeline_step("shadow", "active", "Ajetaan shadow_test + semantiikka...", None);
-            on_update(&self.state);
-            if ui_pacing {
-                thread::sleep(Duration::from_millis(180));
-            }
+                let ver = next_ver;
+                next_ver = next_fresh_version(&self.engine, &cell_id, ver);
+                let (so, src) =
+                    match wrap_and_compile(&self.engine, &cell_id, NORMALIZER_ROLE, ver, &code) {
+                        Ok(pair) => pair,
+                        Err(compile_err) => {
+                            let snippet: String = compile_err.chars().take(450).collect();
+                            if verbose {
+                                println!(
+                                    "    [Meta-Cell {:<17}] attempt {attempt} compile failed for v{ver}: {snippet}",
+                                    source.as_str()
+                                );
+                            }
+                            attempt_req.target.failure_examples.push(format!(
+                                "Previous Rust code failed to compile with:\n{snippet}\nFix the compiler error cleanly."
+                            ));
+                            continue;
+                        }
+                    };
 
-            let report = shadow_test(&cell_id, ver, &so, &self.observed_inputs, 500.0);
-            if !report.passed {
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] shadow_test failed (panics={}, avg_lat={:.2}µs)",
-                        source.as_str(),
-                        report.panic_count,
-                        report.avg_latency_us
-                    );
+                self.set_pipeline_step("validate", "done", format!("OK → käännetty v{ver}.so"), None);
+                self.set_pipeline_step("shadow", "active", "Ajetaan shadow_test + semantiikka...", None);
+                on_update(&self.state);
+                if ui_pacing {
+                    thread::sleep(Duration::from_millis(180));
                 }
-                continue;
-            }
 
-            if let Err(sem_err) =
-                verify_candidate_semantics(&cell_id, ver, &so, &self.observed_inputs)
-            {
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] semantic check failed: {sem_err}",
-                        source.as_str()
-                    );
+                let report = shadow_test(&cell_id, ver, &so, &self.observed_inputs, 500.0);
+                if !report.passed {
+                    if verbose {
+                        println!(
+                            "    [Meta-Cell {:<17}] attempt {attempt} shadow_test failed (panics={}, avg_lat={:.2}µs)",
+                            source.as_str(),
+                            report.panic_count,
+                            report.avg_latency_us
+                        );
+                    }
+                    attempt_req.target.failure_examples.push(format!(
+                        "Previous candidate failed shadow_test (panics={}). Never panic on empty or malformed input.",
+                        report.panic_count
+                    ));
+                    continue;
                 }
-                continue;
-            }
 
-            self.set_pipeline_step(
-                "shadow",
-                "done",
-                format!("0 paniikkia · {:.1} µs", report.avg_latency_us),
-                None,
-            );
-            self.set_pipeline_step(
-                "swap",
-                "active",
-                format!("Vaihdetaan v{live_ver} → v{ver}..."),
-                Some(format!("hot_swap (v{live_ver} → v{ver})")),
-            );
-            on_update(&self.state);
-            if ui_pacing {
-                thread::sleep(Duration::from_millis(180));
-            }
+                if let Err(sem_err) =
+                    verify_candidate_semantics(&cell_id, ver, &so, &self.observed_inputs)
+                {
+                    if verbose {
+                        println!(
+                            "    [Meta-Cell {:<17}] attempt {attempt} semantic check failed: {sem_err}",
+                            source.as_str()
+                        );
+                    }
+                    attempt_req.target.failure_examples.push(format!(
+                        "Previous candidate failed semantic check: {sem_err}"
+                    ));
+                    continue;
+                }
 
-            let outcome = attempt_hot_swap_with_source(
-                &mut self.engine,
-                &cell_id,
-                NORMALIZER_ROLE,
-                NORMALIZER_INTENT,
-                NORMALIZER_SIGNATURE,
-                ver,
-                &so,
-                &src,
-                &self.observed_inputs,
-                500.0,
-                Some(source),
-            )?;
-
-            if let HotSwapOutcome::Swapped {
-                old_version,
-                new_version,
-                report,
-                ..
-            } = outcome
-            {
+                self.set_pipeline_step(
+                    "shadow",
+                    "done",
+                    format!("0 paniikkia · {:.1} µs", report.avg_latency_us),
+                    None,
+                );
                 self.set_pipeline_step(
                     "swap",
-                    "done",
-                    format!("v{old_version} → v{new_version} aktiivinen"),
-                    Some(format!("hot_swap (v{old_version} → v{new_version})")),
+                    "active",
+                    format!("Vaihdetaan v{live_ver} → v{ver}..."),
+                    Some(format!("hot_swap (v{live_ver} → v{ver})")),
                 );
-                self.push_event(
-                    round,
-                    backend,
-                    "swap",
-                    format!(
-                        "Hot-Swap v{old_version} → v{new_version} (shadow avg {:.2} µs)",
-                        report.avg_latency_us
-                    ),
-                    Some(source.as_str().to_string()),
-                );
-                self.sync_meta_state();
                 on_update(&self.state);
-
-                if verbose {
-                    println!(
-                        "    [Meta-Cell {:<17}] PASSED shadow_test + semantic gate -> Hot-Swapped v{} -> v{} (avg_lat={:.2}µs)",
-                        source.as_str(),
-                        old_version,
-                        new_version,
-                        report.avg_latency_us
-                    );
+                if ui_pacing {
+                    thread::sleep(Duration::from_millis(180));
                 }
-                return Ok((new_version, source));
+
+                let outcome = attempt_hot_swap_with_source(
+                    &mut self.engine,
+                    &cell_id,
+                    NORMALIZER_ROLE,
+                    NORMALIZER_INTENT,
+                    NORMALIZER_SIGNATURE,
+                    ver,
+                    &so,
+                    &src,
+                    &self.observed_inputs,
+                    500.0,
+                    Some(source),
+                )?;
+
+                if let HotSwapOutcome::Swapped {
+                    old_version,
+                    new_version,
+                    report,
+                    ..
+                } = outcome
+                {
+                    self.set_pipeline_step(
+                        "swap",
+                        "done",
+                        format!("v{old_version} → v{new_version} aktiivinen"),
+                        Some(format!("hot_swap (v{old_version} → v{new_version})")),
+                    );
+                    self.push_event(
+                        round,
+                        backend,
+                        "swap",
+                        format!(
+                            "Hot-Swap v{old_version} → v{new_version} (shadow avg {:.2} µs)",
+                            report.avg_latency_us
+                        ),
+                        Some(source.as_str().to_string()),
+                    );
+                    self.sync_meta_state();
+                    on_update(&self.state);
+
+                    if verbose {
+                        println!(
+                            "    [Meta-Cell {:<17}] PASSED shadow_test + semantic gate -> Hot-Swapped v{} -> v{} (avg_lat={:.2}µs)",
+                            source.as_str(),
+                            old_version,
+                            new_version,
+                            report.avg_latency_us
+                        );
+                    }
+                    return Ok((new_version, source));
+                }
             }
         }
 

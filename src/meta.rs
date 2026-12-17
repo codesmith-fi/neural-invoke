@@ -2,8 +2,9 @@ use crate::memory::{CellRecord, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
 use crate::signal::{now_us, Intent, Signal, Trace};
 use crate::synthesizer::{
-    build_meta_user_prompt, strip_markdown_fences, GeneratorSource, SecondaryLlmConfig,
-    DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL, META_CELL_SYSTEM_PROMPT,
+    build_meta_user_prompt, llm_max_tokens, llm_timeout_secs, strip_markdown_fences,
+    ChatTemplateKwargs, GeneratorSource, SecondaryLlmConfig, DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL,
+    META_CELL_SYSTEM_PROMPT,
 };
 use crate::NeuralRuntime;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ pub const DEFAULT_PROBATION_RUNS: u32 = 5;
 pub const DEFAULT_PROBATION_MAX_PANICS: u32 = 2;
 pub const DEFAULT_LLM_SKIP_THRESHOLD: u32 = 2;
 pub const DEFAULT_LLM_SKIP_RUNS: u32 = 2;
-pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = crate::synthesizer::DEFAULT_LLM_TIMEOUT_SECS;
 pub const META_GUARD_FILENAME: &str = "meta_guard.json";
 pub const MAX_REPLAY_REGRESSIONS: usize = 5;
 pub const REPLAY_EDGE_LONG_LEN: usize = 2048;
@@ -741,7 +742,7 @@ pub fn synthesize_cell_logic_with_traces(
     let url = endpoint.unwrap_or(DEFAULT_LLM_ENDPOINT);
     let model_name = model.unwrap_or(DEFAULT_MODEL);
 
-    let failure_feedback = if !traces.is_empty() {
+    let mut failure_feedback = if !traces.is_empty() {
         summarize_recent_failures(traces, &req.target.cell_id, DEFAULT_FAILURE_FEEDBACK_ITEMS)
     } else {
         let synthetic: Vec<Trace> = req
@@ -756,6 +757,17 @@ pub fn synthesize_cell_logic_with_traces(
             DEFAULT_FAILURE_FEEDBACK_ITEMS,
         )
     };
+    if !traces.is_empty() && !req.target.failure_examples.is_empty() {
+        for ex in &req.target.failure_examples {
+            let trimmed = ex.trim();
+            if !trimmed.is_empty() && !failure_feedback.contains(trimmed) {
+                if !failure_feedback.is_empty() {
+                    failure_feedback.push('\n');
+                }
+                failure_feedback.push_str(trimmed);
+            }
+        }
+    }
 
     match request_llm_cell_logic(req, &failure_feedback, url, model_name) {
         Ok(code) => {
@@ -783,6 +795,8 @@ struct MetaChatRequest<'a> {
     model: &'a str,
     messages: Vec<MetaChatMessage<'a>>,
     temperature: f32,
+    max_tokens: u32,
+    chat_template_kwargs: ChatTemplateKwargs,
 }
 
 #[derive(Serialize)]
@@ -838,10 +852,14 @@ fn request_llm_cell_logic(
             },
         ],
         temperature: 0.1,
+        max_tokens: llm_max_tokens(),
+        chat_template_kwargs: ChatTemplateKwargs {
+            enable_thinking: false,
+        },
     };
 
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(llm_timeout_secs()))
         .build();
     let resp = agent
         .post(endpoint)
@@ -889,6 +907,13 @@ pub fn wrap_and_compile(
 ) -> Result<(PathBuf, String), String> {
     validate_llm_output(pure_logic_code)?;
 
+    // Strip redundant `use serde_json::Value;` if emitted by an LLM, since the wrapper imports it.
+    let sanitized_logic: String = pure_logic_code
+        .lines()
+        .filter(|line| line.trim() != "use serde_json::Value;")
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let wrapped_source = format!(
         r#"use serde::{{Deserialize, Serialize}};
 use serde_json::Value;
@@ -920,7 +945,7 @@ struct Signal {{
     memory_context: Vec<Trace>,
 }}
 
-{pure_logic_code}
+{sanitized_logic}
 
 pub fn run(input: Value) -> Result<Value, String> {{
     let mut sig: Signal = serde_json::from_value(input).map_err(|e| format!("bad Signal: {{e}}"))?;

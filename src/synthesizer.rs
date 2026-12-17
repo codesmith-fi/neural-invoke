@@ -7,9 +7,28 @@ use std::time::Duration;
 
 pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "local-model";
-pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_LLM_MAX_TOKENS: u32 = 3072;
+pub const LLM_TIMEOUT_ENV: &str = "NEURAL_LLM_TIMEOUT_SECS";
+pub const LLM_MAX_TOKENS_ENV: &str = "NEURAL_LLM_MAX_TOKENS";
 pub const SECONDARY_LLM_ENDPOINT_ENV: &str = "NEURAL_SECONDARY_LLM_ENDPOINT";
 pub const SECONDARY_LLM_MODEL_ENV: &str = "NEURAL_SECONDARY_LLM_MODEL";
+
+pub fn llm_timeout_secs() -> u64 {
+    std::env::var(LLM_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS)
+}
+
+pub fn llm_max_tokens() -> u32 {
+    std::env::var(LLM_MAX_TOKENS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 128)
+        .unwrap_or(DEFAULT_LLM_MAX_TOKENS)
+}
 
 /// Identifies which generator in the sequential Cold Path fallback chain produced a candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,15 +85,15 @@ Mandatory contract:
 /// Strict C-ABI Meta-Cell system prompt for pure `cell_logic` synthesis.
 pub const META_CELL_SYSTEM_PROMPT: &str = "\
 You are the neural-invoke Meta-Cell Rust synthesizer targeting a strict C-ABI harness (`neural_exec`).
-Output ONLY valid, compilable Rust code with zero prose or explanations.
+Output ONLY valid, compilable Rust code with zero prose, zero markdown commentary, and no explanations.
 
 Mandatory contract:
-1. Export exactly:
-   `pub fn cell_logic(input: &str, prior_failures: usize, current_confidence: f64) -> (String, f64, u8)`
-   where `u8` maps to Intent: `0 = Query`, `1 = Synthesis`, `2 = Correction`, `3 = Optimization`.
-2. Bounds & input safety: ALWAYS check input/slice lengths (`is_empty()`, `.get(...)`) to prevent `index out of bounds` panics; handle empty strings, long strings, and NaN/Inf floats safely; never `.unwrap()`.
-3. Strict forbidden list: NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::io`, `std::net`, `std::process`, `std::env`, `std::thread`, `std::alloc`, `Box::leak`, `include_str!`, `include_bytes!`, or any external dependencies.
-4. Keep execution pure and sub-microsecond.";
+1. Export: `pub fn cell_logic(input: &str, prior_failures: usize, current_confidence: f64) -> (String, f64, u8)`
+   (`u8` Intent: `0 = Query`, `1 = Synthesis`, `2 = Correction`, `3 = Optimization`). Small private helper fns are allowed.
+2. In-scope types: `serde_json::Value` is already imported in scope (do NOT re-import `use serde_json::Value;`). Use `serde_json::from_str::<Value>` for JSON parsing instead of hand-writing a JSON parser.
+3. Safety: ALWAYS check slice/input lengths (`is_empty()`, `.get(...)`) to prevent `index out of bounds` panics; handle empty strings, long strings, and NaN/Inf floats safely; NEVER `.unwrap()` or `.expect()`.
+4. Forbidden: NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::io`, `std::net`, `std::process`, `std::env`, `std::thread`, `std::alloc`, `Box::leak`, `include_str!`, `include_bytes!`, or other external crates.
+5. Keep code concise (under ~120 lines), direct, and fast.";
 
 /// Builds the structured user prompt for standard cell synthesis, including
 /// `Previous failures to avoid:` only when `failure_feedback` is non-empty.
@@ -352,10 +371,17 @@ pub struct Synthesizer {
 }
 
 #[derive(Serialize)]
+pub struct ChatTemplateKwargs {
+    pub enable_thinking: bool,
+}
+
+#[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     temperature: f32,
+    max_tokens: u32,
+    chat_template_kwargs: ChatTemplateKwargs,
 }
 
 #[derive(Serialize)]
@@ -423,10 +449,14 @@ impl Synthesizer {
                 },
             ],
             temperature: 0.1,
+            max_tokens: llm_max_tokens(),
+            chat_template_kwargs: ChatTemplateKwargs {
+                enable_thinking: false,
+            },
         };
 
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(llm_timeout_secs()))
             .build();
         let response = agent
             .post(&self.endpoint)
@@ -589,7 +619,13 @@ serde_json = "1"
 
 /// Strips surrounding markdown code fences (e.g. ```rust ... ```) from LLM output.
 pub fn strip_markdown_fences(raw: &str) -> String {
-    let trimmed = raw.trim();
+    // Strip optional <think>...</think> reasoning blocks emitted by local reasoning models.
+    let without_think = if let Some(end_think) = raw.rfind("</think>") {
+        &raw[end_think + "</think>".len()..]
+    } else {
+        raw
+    };
+    let trimmed = without_think.trim();
     if let Some(start_idx) = trimmed.find("```") {
         let after_fence = &trimmed[start_idx + 3..];
         let code_start = match after_fence.find('\n') {
