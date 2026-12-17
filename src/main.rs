@@ -4,6 +4,7 @@ use neural_invoke::meta::{
     HotSwapOutcome, MetaSolveRequest,
 };
 use neural_invoke::observe::{inspect_dir, DEFAULT_RECENT_LIMIT};
+use neural_invoke::report::{export_html_report, DEFAULT_REPORT_FILENAME};
 use neural_invoke::signal::{Intent, Signal};
 use neural_invoke::NeuralRuntime;
 use std::collections::HashMap;
@@ -12,6 +13,39 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--export-html") {
+        let mut dir = PathBuf::from(".neural_invoke");
+        let mut out_path: Option<PathBuf> = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--dir" && i + 1 < args.len() {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            } else if args[i] == "--export-html" {
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let target = out_path.unwrap_or_else(|| dir.join(DEFAULT_REPORT_FILENAME));
+        match export_html_report(&dir, &target) {
+            Ok(written) => {
+                println!("Exported static HTML observability report to {}", written.display());
+                return;
+            }
+            Err(err) => {
+                eprintln!("[ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if args.iter().any(|a| a == "--status" || a == "--inspect") {
         let mut dir = PathBuf::from(".neural_invoke");
         let mut limit = DEFAULT_RECENT_LIMIT;
