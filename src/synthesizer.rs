@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "local-model";
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
 
 const FFI_HARNESS_RS: &str = r#"#[forbid(unsafe_code)]
 mod cell;
@@ -325,7 +327,11 @@ Mandatory requirements:
             temperature: 0.1,
         };
 
-        let response = ureq::post(&self.endpoint)
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
+            .build();
+        let response = agent
+            .post(&self.endpoint)
             .send_json(&payload)
             .map_err(|e| format!("LLM request to {} failed: {e}", self.endpoint))?;
 

@@ -498,6 +498,13 @@ impl SignalBus {
 
                 *signal = next_signal;
 
+                let _ = crate::meta::observe_probation_run(
+                    engine,
+                    &raw.cell_id,
+                    &stage.name,
+                    recovered_from_panic,
+                );
+
                 Ok(StageReport {
                     stage_name: stage.name.clone(),
                     cell_id: raw.cell_id,
@@ -527,6 +534,8 @@ impl SignalBus {
                 };
                 signal.push_trace(fail_trace.clone());
                 self.record(fail_trace);
+
+                let _ = crate::meta::observe_probation_run(engine, &cell_id, &stage.name, is_panic);
 
                 let version = engine.memory.get(&cell_id).map(|r| r.version).unwrap_or(0);
                 Ok(StageReport {

@@ -5,7 +5,17 @@ use crate::synthesizer::{strip_markdown_fences, DEFAULT_LLM_ENDPOINT, DEFAULT_MO
 use crate::NeuralRuntime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+pub const DEFAULT_PROBATION_RUNS: u32 = 5;
+pub const DEFAULT_PROBATION_MAX_PANICS: u32 = 2;
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
+pub const META_GUARD_FILENAME: &str = "meta_guard.json";
 
 const FORBIDDEN_TOKENS: &[&str] = &[
     "unsafe",
@@ -15,13 +25,302 @@ const FORBIDDEN_TOKENS: &[&str] = &[
     "libc",
     "ffi",
     "std::fs",
+    "std::io",
     "std::net",
     "std::process",
     "std::env",
     "std::thread",
+    "std::alloc",
+    "Box::leak",
     "include_str!",
     "include_bytes!",
 ];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CellGuardStatus {
+    Active,
+    Quarantine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardBlockReason {
+    Quarantined { consecutive_failures: u32 },
+    CooldownActive { remaining_secs: u64 },
+}
+
+impl std::fmt::Display for GuardBlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuardBlockReason::Quarantined {
+                consecutive_failures,
+            } => write!(
+                f,
+                "Cell is in Quarantine after {consecutive_failures} consecutive failures"
+            ),
+            GuardBlockReason::CooldownActive { remaining_secs } => {
+                write!(f, "Meta synthesis cooldown active ({remaining_secs}s remaining)")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbationState {
+    pub candidate_version: u32,
+    pub archived: ArchivedVersion,
+    pub remaining_runs: u32,
+    pub panic_count: u32,
+    pub max_panics: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CellGuardState {
+    pub status: CellGuardStatus,
+    pub consecutive_failures: u32,
+    pub last_attempt_epoch_secs: Option<u64>,
+    pub probation: Option<ProbationState>,
+}
+
+impl Default for CellGuardState {
+    fn default() -> Self {
+        Self {
+            status: CellGuardStatus::Active,
+            consecutive_failures: 0,
+            last_attempt_epoch_secs: None,
+            probation: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbationOutcome {
+    Normal,
+    InProgress {
+        remaining_runs: u32,
+        panic_count: u32,
+    },
+    Graduated {
+        version: u32,
+    },
+    RolledBack {
+        from_version: u32,
+        to_version: u32,
+        quarantined: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaGuardSnapshot {
+    cooldown_secs: u64,
+    max_consecutive_failures: u32,
+    probation_runs: u32,
+    probation_max_panics: u32,
+    cells: HashMap<String, CellGuardState>,
+}
+
+/// Per-cell safety brake preventing infinite synthesis loops, enforcing cooldowns,
+/// quarantining repeatedly failing cells, and managing post-swap probation auto-rollback.
+#[derive(Debug, Clone)]
+pub struct MetaGuard {
+    path: Option<PathBuf>,
+    pub cooldown_secs: u64,
+    pub max_consecutive_failures: u32,
+    pub probation_runs: u32,
+    pub probation_max_panics: u32,
+    pub cells: HashMap<String, CellGuardState>,
+    dirty: bool,
+}
+
+impl Default for MetaGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetaGuard {
+    pub fn new() -> Self {
+        Self {
+            path: None,
+            cooldown_secs: DEFAULT_COOLDOWN_SECS,
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            probation_runs: DEFAULT_PROBATION_RUNS,
+            probation_max_panics: DEFAULT_PROBATION_MAX_PANICS,
+            cells: HashMap::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn open(base_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load(base_dir.as_ref().join(META_GUARD_FILENAME))
+    }
+
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self {
+                path: Some(path),
+                ..Self::new()
+            });
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read meta guard {}: {e}", path.display()))?;
+        let snap: MetaGuardSnapshot = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed to parse meta guard {}: {e}", path.display()))?;
+        Ok(Self {
+            path: Some(path),
+            cooldown_secs: snap.cooldown_secs,
+            max_consecutive_failures: snap.max_consecutive_failures,
+            probation_runs: snap.probation_runs,
+            probation_max_panics: snap.probation_max_panics,
+            cells: snap.cells,
+            dirty: false,
+        })
+    }
+
+    pub fn with_cooldown_secs(mut self, secs: u64) -> Self {
+        self.cooldown_secs = secs;
+        self
+    }
+
+    pub fn with_max_consecutive_failures(mut self, max: u32) -> Self {
+        self.max_consecutive_failures = max;
+        self
+    }
+
+    pub fn with_probation(mut self, runs: u32, max_panics: u32) -> Self {
+        self.probation_runs = runs;
+        self.probation_max_panics = max_panics;
+        self
+    }
+
+    pub fn is_quarantined(&self, cell_id: &str) -> bool {
+        self.cells
+            .get(cell_id)
+            .map(|c| c.status == CellGuardStatus::Quarantine)
+            .unwrap_or(false)
+    }
+
+    pub fn can_attempt(&self, cell_id: &str, now_secs: u64) -> Result<(), GuardBlockReason> {
+        if let Some(state) = self.cells.get(cell_id) {
+            if state.status == CellGuardStatus::Quarantine {
+                return Err(GuardBlockReason::Quarantined {
+                    consecutive_failures: state.consecutive_failures,
+                });
+            }
+            if let Some(last) = state.last_attempt_epoch_secs {
+                let elapsed = now_secs.saturating_sub(last);
+                if elapsed < self.cooldown_secs {
+                    return Err(GuardBlockReason::CooldownActive {
+                        remaining_secs: self.cooldown_secs - elapsed,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_attempt(&mut self, cell_id: &str, now_secs: u64) {
+        let state = self.cells.entry(cell_id.to_string()).or_default();
+        state.last_attempt_epoch_secs = Some(now_secs);
+        self.dirty = true;
+    }
+
+    pub fn record_failure(&mut self, cell_id: &str) -> bool {
+        let state = self.cells.entry(cell_id.to_string()).or_default();
+        state.consecutive_failures += 1;
+        let quarantined = state.consecutive_failures >= self.max_consecutive_failures;
+        if quarantined {
+            state.status = CellGuardStatus::Quarantine;
+        }
+        self.dirty = true;
+        quarantined
+    }
+
+    pub fn start_probation(
+        &mut self,
+        cell_id: &str,
+        candidate_version: u32,
+        archived: ArchivedVersion,
+    ) {
+        let state = self.cells.entry(cell_id.to_string()).or_default();
+        state.probation = Some(ProbationState {
+            candidate_version,
+            archived,
+            remaining_runs: self.probation_runs,
+            panic_count: 0,
+            max_panics: self.probation_max_panics,
+        });
+        self.dirty = true;
+    }
+
+    pub fn reset_quarantine(&mut self, cell_id: &str) {
+        if let Some(state) = self.cells.get_mut(cell_id) {
+            state.status = CellGuardStatus::Active;
+            state.consecutive_failures = 0;
+            state.last_attempt_epoch_secs = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Atomically persists `meta_guard.json` via `.tmp -> fs::rename`.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let Some(ref path) = self.path else {
+            self.dirty = false;
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create meta guard dir {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let snap = MetaGuardSnapshot {
+            cooldown_secs: self.cooldown_secs,
+            max_consecutive_failures: self.max_consecutive_failures,
+            probation_runs: self.probation_runs,
+            probation_max_panics: self.probation_max_panics,
+            cells: self.cells.clone(),
+        };
+        let json = serde_json::to_string_pretty(&snap)
+            .map_err(|e| format!("Failed to serialize meta guard: {e}"))?;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| {
+                format!("Failed to create temp meta guard {}: {e}", tmp_path.display())
+            })?;
+            file.write_all(json.as_bytes()).map_err(|e| {
+                format!("Failed to write temp meta guard {}: {e}", tmp_path.display())
+            })?;
+            file.sync_all().map_err(|e| {
+                format!("Failed to sync temp meta guard {}: {e}", tmp_path.display())
+            })?;
+        }
+        fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "Failed to atomically rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureContext {
@@ -289,7 +588,11 @@ Strict rules:
         temperature: 0.1,
     };
 
-    let resp = ureq::post(endpoint)
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
+        .build();
+    let resp = agent
+        .post(endpoint)
         .send_json(&payload)
         .map_err(|e| format!("Meta-Cell LLM request to {endpoint} failed: {e}"))?;
     let parsed: MetaChatResponse = resp
@@ -578,6 +881,8 @@ pub fn attempt_hot_swap(
             report.failure_reasons.join("; ")
         };
 
+        engine.meta_guard.record_failure(cell_id);
+
         engine.bus.record(Trace {
             cell_id: cell_id.to_string(),
             action: format!(
@@ -596,12 +901,17 @@ pub fn attempt_hot_swap(
         });
     }
 
-    // Archive previous live version for rollback.
+    // Archive previous live version for rollback and enter probation window.
     let archived = existing.as_ref().map(|prev| ArchivedVersion {
         version: prev.version,
         so_path: prev.so_path.clone(),
         source_code: prev.source_code.clone(),
     });
+    if let Some(ref arch) = archived {
+        engine
+            .meta_guard
+            .start_probation(cell_id, candidate_version, arch.clone());
+    }
 
     // Atomically swap live NativeRuntime Library cache handle to v+1.
     engine
@@ -651,6 +961,111 @@ pub fn attempt_hot_swap(
     })
 }
 
+/// Evaluates a live production run against `engine.meta_guard`'s probation window:
+/// - During probation, if `panic_count >= probation_max_panics` (>= 2), automatically rolls back
+///   the live cell to its archived `v` version, increments `consecutive_failures`, and logs a Trace.
+/// - After `probation_runs` complete without breaching the panic threshold, graduates the cell
+///   and resets `consecutive_failures = 0`.
+/// - Outside probation, a clean production run resets `consecutive_failures = 0`.
+pub fn observe_probation_run(
+    engine: &mut NeuralRuntime,
+    cell_id: &str,
+    role: &str,
+    panicked: bool,
+) -> Result<ProbationOutcome, String> {
+    let rollback_target: Option<(u32, ArchivedVersion)>;
+    let outcome: ProbationOutcome;
+
+    {
+        let Some(state) = engine.meta_guard.cells.get_mut(cell_id) else {
+            return Ok(ProbationOutcome::Normal);
+        };
+
+        if let Some(ref mut prob) = state.probation {
+            if panicked {
+                prob.panic_count += 1;
+            }
+            if prob.panic_count >= prob.max_panics {
+                let from_v = prob.candidate_version;
+                let arch = prob.archived.clone();
+                state.probation = None;
+                state.consecutive_failures += 1;
+                let quarantined =
+                    state.consecutive_failures >= engine.meta_guard.max_consecutive_failures;
+                if quarantined {
+                    state.status = CellGuardStatus::Quarantine;
+                }
+                engine.meta_guard.dirty = true;
+                rollback_target = Some((from_v, arch.clone()));
+                outcome = ProbationOutcome::RolledBack {
+                    from_version: from_v,
+                    to_version: arch.version,
+                    quarantined,
+                };
+            } else {
+                prob.remaining_runs = prob.remaining_runs.saturating_sub(1);
+                engine.meta_guard.dirty = true;
+                if prob.remaining_runs == 0 {
+                    let grad_v = prob.candidate_version;
+                    state.probation = None;
+                    state.consecutive_failures = 0;
+                    state.status = CellGuardStatus::Active;
+                    rollback_target = None;
+                    outcome = ProbationOutcome::Graduated { version: grad_v };
+                } else {
+                    rollback_target = None;
+                    outcome = ProbationOutcome::InProgress {
+                        remaining_runs: prob.remaining_runs,
+                        panic_count: prob.panic_count,
+                    };
+                }
+            }
+        } else {
+            rollback_target = None;
+            if !panicked && state.consecutive_failures > 0 {
+                state.consecutive_failures = 0;
+                engine.meta_guard.dirty = true;
+            }
+            outcome = ProbationOutcome::Normal;
+        }
+    }
+
+    if let Some((from_v, arch)) = rollback_target {
+        // Restore archived v version atomically into NativeRuntime and NeuronMemory.
+        let arch_path = Path::new(&arch.so_path);
+        engine
+            .runtime
+            .preload(cell_id, arch.version, arch_path)
+            .map_err(|e| format!("Probation rollback preload failed for {cell_id}: {e}"))?;
+
+        if let Some(rec) = engine.memory.get_mut(cell_id) {
+            rec.version = arch.version;
+            rec.so_path = arch.so_path.clone();
+            rec.source_code = arch.source_code.clone();
+        }
+        engine.memory.save()?;
+
+        engine.bus.record(Trace {
+            cell_id: cell_id.to_string(),
+            action: format!(
+                "{role}:probation_auto_rollback(v{from_v}->v{})",
+                arch.version
+            ),
+            confidence_delta: -0.25,
+            timestamp_us: now_us(),
+        });
+    } else if let ProbationOutcome::Graduated { version } = outcome {
+        engine.bus.record(Trace {
+            cell_id: cell_id.to_string(),
+            action: format!("{role}:probation_graduated(v{version})"),
+            confidence_delta: 0.05,
+            timestamp_us: now_us(),
+        });
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,6 +1110,147 @@ pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) { (input.t
     (include_str!("Cargo.toml").to_string(), c, 3)
 }"#;
         assert!(validate_llm_output(with_include).is_err());
+
+        let with_io = r#"pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) {
+    let _ = std::io::stdout();
+    (input.to_string(), c, 3)
+}"#;
+        assert!(validate_llm_output(with_io).is_err());
+
+        let with_leak = r#"pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) {
+    let _leaked: &'static str = Box::leak(input.to_string().into_boxed_str());
+    (input.to_string(), c, 3)
+}"#;
+        assert!(validate_llm_output(with_leak).is_err());
+
+        let with_alloc = r#"pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) {
+    let _ = std::alloc::Layout::new::<u8>();
+    (input.to_string(), c, 3)
+}"#;
+        assert!(validate_llm_output(with_alloc).is_err());
+    }
+
+    #[test]
+    fn test_meta_guard_cooldown_blocks_immediate_retry() {
+        let mut guard = MetaGuard::new().with_cooldown_secs(60);
+        assert!(guard.can_attempt("cell_x", 1000).is_ok());
+
+        guard.record_attempt("cell_x", 1000);
+        assert_eq!(
+            guard.can_attempt("cell_x", 1015),
+            Err(GuardBlockReason::CooldownActive { remaining_secs: 45 })
+        );
+        assert!(guard.can_attempt("cell_x", 1060).is_ok());
+    }
+
+    #[test]
+    fn test_meta_guard_quarantines_after_three_consecutive_failures() {
+        let mut guard = MetaGuard::new()
+            .with_cooldown_secs(0)
+            .with_max_consecutive_failures(3);
+
+        assert!(!guard.record_failure("cell_q"));
+        assert!(!guard.is_quarantined("cell_q"));
+        assert!(!guard.record_failure("cell_q"));
+        assert!(!guard.is_quarantined("cell_q"));
+        assert!(guard.record_failure("cell_q"));
+        assert!(guard.is_quarantined("cell_q"));
+
+        assert_eq!(
+            guard.can_attempt("cell_q", 2000),
+            Err(GuardBlockReason::Quarantined {
+                consecutive_failures: 3
+            })
+        );
+
+        guard.reset_quarantine("cell_q");
+        assert!(!guard.is_quarantined("cell_q"));
+        assert!(guard.can_attempt("cell_q", 2000).is_ok());
+    }
+
+    #[test]
+    fn test_probation_auto_rollback_on_two_panics() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v03c1_probation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        // Unreachable LLM so live panics during probation do not self-heal away the test trigger.
+        let mut engine = NeuralRuntime::new(&test_dir)
+            .expect("init runtime")
+            .with_endpoint("http://127.0.0.1:1/v1/chat/completions");
+
+        let stage = demo_cells::optimizer_stage();
+        let live_v1 = engine
+            .ensure_cell_source(&stage.intent, &stage.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("seed live v1");
+
+        // v2 passes shadow_test on "safe" inputs, but panics in production on "boom".
+        let sneaky_v2_logic = r#"pub fn cell_logic(input: &str, _prior_failures: usize, c: f64) -> (String, f64, u8) {
+    if input.contains("boom") {
+        let empty: Vec<u8> = Vec::new();
+        let _ = empty[0];
+    }
+    (format!("{input} | [optimizer:v2_sneaky]"), (c + 0.05).clamp(0.0, 1.0), 3)
+}"#;
+        let (v2_so, v2_src) =
+            wrap_and_compile(&engine, &live_v1.id, "optimizer", 2, sneaky_v2_logic)
+                .expect("compile sneaky v2");
+
+        let shadow_inputs = vec![Signal::new(Intent::Optimization, "safe_input", 0.75, "shadow")];
+        let swap = attempt_hot_swap(
+            &mut engine,
+            &live_v1.id,
+            "optimizer",
+            &stage.intent,
+            &stage.signature,
+            2,
+            &v2_so,
+            &v2_src,
+            &shadow_inputs,
+            500.0,
+        )
+        .expect("hot swap v2");
+        assert!(matches!(swap, HotSwapOutcome::Swapped { new_version: 2, .. }));
+        assert_eq!(engine.memory.get(&live_v1.id).unwrap().version, 2);
+
+        // Production run 1: panic #1 during probation (still on v2, panic_count == 1).
+        let mut s1 = Signal::new(Intent::Optimization, "boom_1", 0.75, "prod");
+        let rep1 = engine.dispatch_stage(&stage, &mut s1).expect("survive panic 1");
+        assert!(rep1.recovered_from_panic);
+        assert_eq!(engine.memory.get(&live_v1.id).unwrap().version, 2);
+
+        // Production run 2: panic #2 during probation -> automatic rollback to archived v1!
+        let mut s2 = Signal::new(Intent::Optimization, "boom_2", 0.75, "prod");
+        let rep2 = engine.dispatch_stage(&stage, &mut s2).expect("survive panic 2");
+        assert!(rep2.recovered_from_panic);
+
+        assert_eq!(
+            engine.memory.get(&live_v1.id).unwrap().version,
+            1,
+            "v2 must automatically roll back to v1 after 2 probation panics"
+        );
+        assert!(engine.runtime.is_cached(&live_v1.id, 1));
+        assert_eq!(
+            engine.meta_guard.cells.get(&live_v1.id).unwrap().consecutive_failures,
+            1
+        );
+
+        // Subsequent production run executes restored v1 cleanly!
+        let mut s3 = Signal::new(Intent::Optimization, "boom_after_rollback", 0.75, "prod");
+        let rep3 = engine.dispatch_stage(&stage, &mut s3).expect("v1 runs cleanly");
+        assert!(!rep3.recovered_from_panic);
+        assert_eq!(rep3.version, 1);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod synthesizer;
 
 use crate::bus::{ChainResult, PipelineStage, SignalBus, SignalGraph, StageReport};
 use crate::memory::{push_bounded_error, CellRecord, ErrorEntry, NeuronMemory};
+use crate::meta::MetaGuard;
 use crate::runtime::{ExecError, NativeRuntime};
 use crate::signal::Signal;
 use crate::synthesizer::{SynthesisRequest, Synthesizer};
@@ -51,6 +52,7 @@ pub struct RawInvokeResult {
 pub struct NeuralRuntime {
     pub memory: NeuronMemory,
     pub bus: SignalBus,
+    pub meta_guard: MetaGuard,
     pub synthesizer: Synthesizer,
     pub runtime: NativeRuntime,
     last_cell_id: Option<String>,
@@ -62,6 +64,7 @@ impl NeuralRuntime {
         let memory_path = base_dir.join("memory.json");
         let memory = NeuronMemory::load(memory_path)?;
         let bus = SignalBus::open(&base_dir)?;
+        let meta_guard = MetaGuard::open(&base_dir)?;
         let synthesizer = Synthesizer::new(base_dir);
         let mut runtime = NativeRuntime::new();
 
@@ -77,6 +80,7 @@ impl NeuralRuntime {
         Ok(Self {
             memory,
             bus,
+            meta_guard,
             synthesizer,
             runtime,
             last_cell_id: None,
@@ -93,10 +97,12 @@ impl NeuralRuntime {
         self
     }
 
-    /// Flushes deferred Hot Path metadata (`memory.json`) and episodic traces (`traces.jsonl`) to disk.
+    /// Flushes deferred Hot Path metadata (`memory.json`), episodic traces (`traces.jsonl`),
+    /// and MetaGuard safety state (`meta_guard.json`) atomically to disk.
     pub fn flush_memory(&mut self) -> Result<(), String> {
         self.memory.flush()?;
-        self.bus.flush()
+        self.bus.flush()?;
+        self.meta_guard.flush()
     }
 
     /// Dispatches a `Signal` through a single stage using this runtime's persistent `SignalBus`.
@@ -518,6 +524,7 @@ impl Drop for NeuralRuntime {
     fn drop(&mut self) {
         let _ = self.memory.flush();
         let _ = self.bus.flush();
+        let _ = self.meta_guard.flush();
     }
 }
 
