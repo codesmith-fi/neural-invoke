@@ -1,5 +1,6 @@
 pub mod bus;
 pub mod memory;
+pub mod meta;
 pub mod runtime;
 pub mod signal;
 pub mod synthesizer;

@@ -1,6 +1,11 @@
 use neural_invoke::bus::{demo_cells, PipelineStage, SignalBus};
+use neural_invoke::meta::{
+    analyze_worst_cell, attempt_hot_swap, synthesize_cell_logic, validate_llm_output,
+    wrap_and_compile, HotSwapOutcome, MetaSolveRequest,
+};
 use neural_invoke::signal::{Intent, Signal};
 use neural_invoke::NeuralRuntime;
+use std::collections::HashMap;
 use std::time::Duration;
 
 fn main() {
@@ -13,7 +18,7 @@ fn main() {
 fn run_demo() -> Result<(), String> {
     let mut engine = NeuralRuntime::new(".neural_invoke")?;
 
-    println!("=== neural-invoke v0.3b: Dynamic Intent DAG + Confidence Decay Demo ===\n");
+    println!("=== neural-invoke v0.3c: Dynamic Intent DAG + Confidence Decay + Meta-Cell Demo ===\n");
     println!(
         "[Startup] Loaded {} persisted episodic trace(s) from {:?}\n",
         engine.bus.traces().len(),
@@ -190,7 +195,122 @@ pub fn run(_input: Value) -> Result<Value, String> {
         med_total,
         med_c_abi
     );
-    println!("  [{}] Cell panic (-99) survived without crashing SignalBus", mark(panic_survived));
+    println!("  [{}] Cell panic (-99) survived without crashing SignalBus\n", mark(panic_survived));
+
+    // 6. v0.3c Meta-Cell Cold Path Demo:
+    //    analyze traces -> MetaSolveRequest -> synthesize pure logic -> validate -> compile v+1
+    //    -> shadow test -> rollback test (rejected panicking candidate) -> hot-swap (valid v+1)
+    println!("=== [6/6] v0.3c Meta-Cell Cold Path (Shadow Test + Rollback + Hot-Swap) ===");
+
+    let mut latencies = HashMap::new();
+    latencies.insert(rec_p.id.clone(), 42.0);
+    let worst = analyze_worst_cell(demo_bus.traces(), &engine.memory, &latencies)
+        .ok_or_else(|| "No traces available for Meta-Cell analysis".to_string())?;
+    println!(
+        "  analyze_worst_cell   : {} (role={}, v{}, panics={}, failures={})",
+        worst.cell_id, worst.role, worst.current_version, worst.panic_count, worst.failure_count
+    );
+
+    let shadow_inputs = vec![
+        Signal::new(Intent::Optimization, "shadow_case_1", 0.75, "meta_shadow"),
+        Signal::new(Intent::Optimization, "shadow_case_2", 0.80, "meta_shadow"),
+        Signal::new(Intent::Query, "shadow_case_3", 0.65, "meta_shadow"),
+    ];
+
+    let live_ver = engine.memory.get(&rec_p.id).map(|r| r.version).unwrap_or(1);
+    let bad_ver = live_ver + 1;
+
+    // 6a. Rollback test: deliberately panicking candidate must be rejected without touching live version
+    let bad_logic = r#"pub fn cell_logic(_input: &str, _prior_failures: usize, _c: f64) -> (String, f64, u8) {
+    let empty: Vec<u8> = Vec::new();
+    let _ = empty[0];
+    ("never".to_string(), 0.0, 2)
+}"#;
+    let (bad_so, bad_src) =
+        wrap_and_compile(&engine, &rec_p.id, "faulty_probe", bad_ver, bad_logic)?;
+    let rollback_res = attempt_hot_swap(
+        &mut engine,
+        &rec_p.id,
+        "faulty_probe",
+        &panic_stage.intent,
+        &panic_stage.signature,
+        bad_ver,
+        &bad_so,
+        &bad_src,
+        &shadow_inputs,
+        500.0,
+    )?;
+    let rollback_ok = matches!(rollback_res, HotSwapOutcome::RolledBack { .. });
+    match &rollback_res {
+        HotSwapOutcome::RolledBack {
+            kept_version,
+            rejected_version,
+            report,
+            ..
+        } => {
+            println!(
+                "  rollback_test        : RolledBack v{} -> kept v{} (panics={}, avg_conf={:.2})",
+                rejected_version, kept_version, report.panic_count, report.avg_confidence
+            );
+        }
+        HotSwapOutcome::Swapped { .. } => {
+            println!("  rollback_test        : UNEXPECTED SWAP");
+        }
+    }
+
+    // 6b. Hot-Swap test: synthesize pure logic (local LLM or deterministic fallback) -> validate -> compile -> shadow test -> hot-swap
+    let meta_req = MetaSolveRequest {
+        target: worst,
+        intent_description: panic_stage.intent.clone(),
+        signature: panic_stage.signature.clone(),
+        latency_budget_us: 500.0,
+        test_inputs: shadow_inputs.clone(),
+    };
+    let (pure_logic, used_fallback) = synthesize_cell_logic(&meta_req, None, None, true)?;
+    validate_llm_output(&pure_logic)?;
+
+    let good_ver = live_ver + 2;
+    let (good_so, good_src) =
+        wrap_and_compile(&engine, &rec_p.id, "faulty_probe", good_ver, &pure_logic)?;
+    let swap_res = attempt_hot_swap(
+        &mut engine,
+        &rec_p.id,
+        "faulty_probe",
+        &panic_stage.intent,
+        &panic_stage.signature,
+        good_ver,
+        &good_so,
+        &good_src,
+        &shadow_inputs,
+        500.0,
+    )?;
+    let swap_ok = matches!(swap_res, HotSwapOutcome::Swapped { .. });
+    match &swap_res {
+        HotSwapOutcome::Swapped {
+            old_version,
+            new_version,
+            archived,
+            report,
+            ..
+        } => {
+            println!(
+                "  hot_swap_test        : Swapped v{} -> v{} (source={}, archived_v={:?}, avg_lat={:.2}µs, panics={})",
+                old_version,
+                new_version,
+                if used_fallback { "deterministic_fallback" } else { "local_llm" },
+                archived.as_ref().map(|a| a.version),
+                report.avg_latency_us,
+                report.panic_count
+            );
+        }
+        HotSwapOutcome::RolledBack { reason, .. } => {
+            println!("  hot_swap_test        : ROLLED BACK ({reason})");
+        }
+    }
+
+    println!("\n=== v0.3c Meta-Cell Verification ===");
+    println!("  [{}] Faulty candidate rejected by shadow_test & rolled back safely", mark(rollback_ok));
+    println!("  [{}] Validated v+1 candidate passed shadow_test & hot-swapped live", mark(swap_ok));
 
     engine.flush_memory()?;
     Ok(())
