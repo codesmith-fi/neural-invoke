@@ -102,9 +102,9 @@ cargo run --release -- --export-html /tmp/neural_report.html
 
 Generates a single self-contained dark-theme HTML file (default `.neural_invoke/report.html`) with KPI cards, generator source bar, inline SVG DAG diagram, MetaGuard table, interactive event filter buttons (`All`, `Hot-Swap`, `Rollback`, `Synthetic`, `Panic`, `Probation`), and collapsible `<details>` for long error traces. Open directly in any browser with no network connection required.
 
-### 6. Standalone Multi-Backend Demo (`neural-api-demo/`)
+### 6. Standalone Multi-Backend Demo (`neural-api-demo/` — Self-Learning API Integration)
 
-A separate standalone crate in [`neural-api-demo/`](neural-api-demo/README.md) demonstrates the **"1 Intent → 3 Evolving Backend APIs"** scenario across 6 rounds (18 local JSON files with progressive schema drift) plus a zero-dependency live browser dashboard:
+A separate standalone crate in [`neural-api-demo/`](neural-api-demo/README.md) demonstrates **self-learning API integration** (*itseoppiva rajapintaintegraatio* — **"1 Intent → 3 Evolving Backend APIs"**) across 6 rounds (18 local JSON files with progressive schema drift) plus a zero-dependency live browser dashboard:
 
 ```bash
 cd neural-api-demo

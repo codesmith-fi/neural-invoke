@@ -1,6 +1,6 @@
-# neural-api-demo
+# neural-api-demo — Itseoppiva rajapintaintegraatio
 
-Erillinen testidemo [`neural-invoke`](../README.md)-projektin alihakemistossa (`neural-api-demo/`). Projekti demonstroi **"1 Intent → monta muuttuvaa backend-APIa"** -arkkitehtuuria ilman, että demokoodia tai testidataa sotketaan `neural-invoke`:n oman `src/`-hakemiston sekaan.
+Erillinen testidemo [`neural-invoke`](../README.md)-projektin alihakemistossa (`neural-api-demo/`). Projekti demonstroi **itseoppivaa rajapintaintegraatiota** (*Self-Learning / Self-Healing API Integration*) eli **"1 Intent → monta muuttuvaa backend-APIa"** -arkkitehtuuria ilman, että demokoodia tai testidataa sotketaan `neural-invoke`:n oman `src/`-hakemiston sekaan.
 
 ---
 
