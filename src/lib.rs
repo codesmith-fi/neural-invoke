@@ -2,6 +2,7 @@ pub mod bus;
 pub mod memory;
 pub mod meta;
 pub mod observe;
+pub mod parser_demo;
 pub mod report;
 pub mod runtime;
 pub mod signal;

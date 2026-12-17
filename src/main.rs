@@ -4,6 +4,7 @@ use neural_invoke::meta::{
     HotSwapOutcome, MetaSolveRequest,
 };
 use neural_invoke::observe::{inspect_dir, DEFAULT_RECENT_LIMIT};
+use neural_invoke::parser_demo::run_parser_demo;
 use neural_invoke::report::{export_html_report, DEFAULT_REPORT_FILENAME};
 use neural_invoke::signal::{Intent, Signal};
 use neural_invoke::NeuralRuntime;
@@ -13,6 +14,24 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--demo-parser") {
+        let mut dir = PathBuf::from(".neural_invoke");
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--dir" && i + 1 < args.len() {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let Err(err) = run_parser_demo(&dir) {
+            eprintln!("\n[ERROR] {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--export-html") {
         let mut dir = PathBuf::from(".neural_invoke");
