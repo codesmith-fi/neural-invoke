@@ -263,7 +263,7 @@ pub fn run(_input: Value) -> Result<Value, String> {
     let rollback_res = attempt_hot_swap(
         &mut engine,
         &rec_p.id,
-        "faulty_probe",
+        "faulty_probe[synthetic_test]",
         &panic_stage.intent,
         &panic_stage.signature,
         bad_ver,

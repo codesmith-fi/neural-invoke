@@ -48,6 +48,7 @@ pub struct TraceSummary {
     pub panic_count: usize,
     pub hot_swap_count: usize,
     pub meta_rollback_count: usize,
+    pub synthetic_rollback_count: usize,
     pub probation_rollback_count: usize,
 }
 
@@ -143,7 +144,8 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
     let mut inferred_roles: HashMap<String, String> = HashMap::new();
 
     for t in &traces {
-        if let Some(role) = t.action.split(':').next() {
+        if let Some(raw_role) = t.action.split(':').next() {
+            let role = raw_role.trim_end_matches("[synthetic_test]");
             if !role.is_empty() {
                 inferred_roles
                     .entry(t.cell_id.clone())
@@ -157,7 +159,11 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
         if t.action.contains("meta_hot_swap") {
             trace_summary.hot_swap_count += 1;
         }
-        if t.action.contains("meta_rollback") {
+        if t.action.contains("meta_rollback_synthetic")
+            || (t.action.contains("meta_rollback") && t.action.contains("[synthetic_test]"))
+        {
+            trace_summary.synthetic_rollback_count += 1;
+        } else if t.action.contains("meta_rollback") {
             trace_summary.meta_rollback_count += 1;
         }
         if t.action.contains("probation_auto_rollback") {
@@ -304,6 +310,7 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
     // Section 2: Trace summary
     let hs = snap.trace_summary.hot_swap_count;
     let mr = snap.trace_summary.meta_rollback_count;
+    let sr = snap.trace_summary.synthetic_rollback_count;
     let total_attempts = hs + mr;
     let shadow_pass_rate = if total_attempts == 0 {
         "n/a (no attempts)".to_string()
@@ -314,11 +321,17 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
 
     out.push_str("2. Episodic Trace Summary (traces.jsonl)\n");
     out.push_str(&format!(
-        "   total_traces            : {}\n   panics (-99)            : {}\n   meta_hot_swap           : {}\n   meta_rollback           : {}\n   probation_auto_rollback : {}\n   shadow_pass_rate        : {}\n\n",
+        "   total_traces            : {}\n   panics (-99)            : {}\n   meta_hot_swap           : {}\n   meta_rollback           : {}\n",
         snap.trace_summary.total_traces,
         snap.trace_summary.panic_count,
         hs,
-        mr,
+        mr
+    ));
+    if sr > 0 {
+        out.push_str(&format!("   meta_rollback_synthetic : {}\n", sr));
+    }
+    out.push_str(&format!(
+        "   probation_auto_rollback : {}\n   shadow_pass_rate        : {}\n\n",
         snap.trace_summary.probation_rollback_count,
         shadow_pass_rate
     ));
@@ -647,5 +660,38 @@ mod tests {
         assert_eq!(format_archived_versions(&[2, 5, 9]), "v2, v5, v9");
         assert_eq!(format_archived_versions(&[1, 2, 3, 28]), "v1..v28 (4)");
         assert_eq!(format_archived_versions(&[5, 6, 7, 12]), "v5..v12 (4)");
+    }
+
+    #[test]
+    fn test_synthetic_rollbacks_excluded_from_shadow_pass_rate() {
+        let dir = std::env::temp_dir().join(format!(
+            "neural_invoke_observe_synthetic_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let traces_jsonl = [
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v1->v2)","confidence_delta":0.10,"timestamp_us":1}"#,
+            r#"{"cell_id":"cell_a","action":"probe:meta_hot_swap(v2->v3)","confidence_delta":0.10,"timestamp_us":2}"#,
+            r#"{"cell_id":"cell_a","action":"probe[synthetic_test]:meta_rollback(kept=v3,rejected=v4): synthetic panic","confidence_delta":-0.05,"timestamp_us":3}"#,
+            r#"{"cell_id":"cell_a","action":"probe[synthetic_test]:meta_rollback(kept=v3,rejected=v5): synthetic panic","confidence_delta":-0.05,"timestamp_us":4}"#,
+        ]
+        .join("\n");
+        fs::write(dir.join(TRACES_FILENAME), traces_jsonl).unwrap();
+
+        let snap = load_snapshot(&dir).expect("load synthetic fixture");
+        assert_eq!(snap.trace_summary.hot_swap_count, 2);
+        assert_eq!(snap.trace_summary.meta_rollback_count, 0);
+        assert_eq!(snap.trace_summary.synthetic_rollback_count, 2);
+
+        let report = render_report(&snap, 5);
+        assert!(report.contains("meta_hot_swap           : 2"));
+        assert!(report.contains("meta_rollback           : 0"));
+        assert!(report.contains("meta_rollback_synthetic : 2"));
+        // Synthetic rollbacks must NOT reduce shadow_pass_rate (remains 100.0% for 2/2 real swaps).
+        assert!(report.contains("shadow_pass_rate        : 100.0% (2 hot_swap / (2 + 0) total attempts)"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
