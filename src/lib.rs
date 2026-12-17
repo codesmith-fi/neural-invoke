@@ -1,5 +1,7 @@
+pub mod bus;
 pub mod memory;
 pub mod runtime;
+pub mod signal;
 pub mod synthesizer;
 
 use crate::memory::{push_bounded_error, CellRecord, ErrorEntry, NeuronMemory};
@@ -29,6 +31,18 @@ pub struct InvokeResult {
     pub exec_elapsed: Duration,
     /// End-to-end `invoke()` latency.
     pub elapsed: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawInvokeResult {
+    pub cell_id: String,
+    pub version: u32,
+    pub output_json: String,
+    pub path: ExecutionPath,
+    pub exec_elapsed: Duration,
+    pub elapsed: Duration,
+    /// Populated if the cell panicked (`-99`) and was subsequently self-healed.
+    pub recovered_panic: Option<String>,
 }
 
 pub struct NeuralRuntime {
@@ -86,10 +100,31 @@ impl NeuralRuntime {
         signature: &str,
         input: &Value,
     ) -> Result<InvokeResult, String> {
-        let start = Instant::now();
-        let cell_id = NeuronMemory::compute_cell_id(intent, signature);
         let input_json = serde_json::to_string(input)
             .map_err(|e| format!("Failed to serialize input JSON: {e}"))?;
+        let raw = self.invoke_raw_json(intent, signature, &input_json)?;
+        let output: Value = serde_json::from_str(&raw.output_json)
+            .map_err(|e| format!("Cell {} returned invalid JSON output: {e}", raw.cell_id))?;
+        Ok(InvokeResult {
+            cell_id: raw.cell_id,
+            version: raw.version,
+            output,
+            path: raw.path,
+            exec_elapsed: raw.exec_elapsed,
+            elapsed: raw.elapsed,
+        })
+    }
+
+    /// Low-overhead raw JSON invocation path used by `SignalBus` to avoid redundant
+    /// intermediate `serde_json::Value` allocations on the host side.
+    pub fn invoke_raw_json(
+        &mut self,
+        intent: &str,
+        signature: &str,
+        input_json: &str,
+    ) -> Result<RawInvokeResult, String> {
+        let start = Instant::now();
+        let cell_id = NeuronMemory::compute_cell_id(intent, signature);
 
         if let Some((version, invocations, so_path)) = self
             .memory
@@ -101,21 +136,19 @@ impl NeuralRuntime {
             if is_ready {
                 match self
                     .runtime
-                    .execute(&cell_id, version, so_path_ref, &input_json)
+                    .execute(&cell_id, version, so_path_ref, input_json)
                 {
                     Ok(exec_out) => {
-                        let output: Value = serde_json::from_str(&exec_out.payload).map_err(
-                            |e| format!("Cell {cell_id} returned invalid JSON output: {e}"),
-                        )?;
                         // Hot Path: update counters in memory without blocking on disk fsync.
                         self.record_success(&cell_id, false)?;
-                        return Ok(InvokeResult {
+                        return Ok(RawInvokeResult {
                             cell_id,
                             version,
-                            output,
+                            output_json: exec_out.payload,
                             path: ExecutionPath::Hot,
                             exec_elapsed: exec_out.exec_elapsed,
                             elapsed: start.elapsed(),
+                            recovered_panic: None,
                         });
                     }
                     Err(exec_err) => {
@@ -124,8 +157,12 @@ impl NeuralRuntime {
                                 return Err(exec_err.to_string());
                             }
                             ErrorAction::SelfHeal(code) => {
+                                let panic_note = match &exec_err {
+                                    ExecError::Panic(m) => Some(m.clone()),
+                                    _ => None,
+                                };
                                 let entry =
-                                    ErrorEntry::runtime(code, &exec_err.to_string(), &input_json);
+                                    ErrorEntry::runtime(code, &exec_err.to_string(), input_json);
                                 if let Some(rec) = self.memory.get_mut(&cell_id) {
                                     rec.failures += 1;
                                     rec.push_error(entry);
@@ -136,8 +173,9 @@ impl NeuralRuntime {
                                     &cell_id,
                                     intent,
                                     signature,
-                                    &input_json,
+                                    input_json,
                                     true,
+                                    panic_note,
                                     start,
                                 );
                             }
@@ -148,7 +186,7 @@ impl NeuralRuntime {
         }
 
         // Cold Path: cell does not exist yet or its .so binary is missing on disk.
-        self.run_synthesis_loop(&cell_id, intent, signature, &input_json, false, start)
+        self.run_synthesis_loop(&cell_id, intent, signature, input_json, false, None, start)
     }
 
     /// Forces re-synthesis of an existing or new cell via the Cold Path / Self-Healing loop.
@@ -162,7 +200,39 @@ impl NeuralRuntime {
         let cell_id = NeuronMemory::compute_cell_id(intent, signature);
         let input_json = serde_json::to_string(input)
             .map_err(|e| format!("Failed to serialize input JSON: {e}"))?;
-        self.run_synthesis_loop(&cell_id, intent, signature, &input_json, true, start)
+        let raw =
+            self.run_synthesis_loop(&cell_id, intent, signature, &input_json, true, None, start)?;
+        let output: Value = serde_json::from_str(&raw.output_json)
+            .map_err(|e| format!("Cell {} returned invalid JSON output: {e}", raw.cell_id))?;
+        Ok(InvokeResult {
+            cell_id: raw.cell_id,
+            version: raw.version,
+            output,
+            path: raw.path,
+            exec_elapsed: raw.exec_elapsed,
+            elapsed: raw.elapsed,
+        })
+    }
+
+    /// Ensures a cell with the given source code is compiled, registered, and preloaded in cache.
+    /// Skips recompilation if the exact same source code is already compiled on disk.
+    pub fn ensure_cell_source(
+        &mut self,
+        intent: &str,
+        signature: &str,
+        source_code: &str,
+    ) -> Result<CellRecord, String> {
+        let cell_id = NeuronMemory::compute_cell_id(intent, signature);
+        if let Some(existing) = self.memory.get(&cell_id).cloned() {
+            let so_path = Path::new(&existing.so_path);
+            if existing.source_code == source_code && so_path.exists() {
+                self.runtime
+                    .preload(&cell_id, existing.version, so_path)
+                    .map_err(|e| e.to_string())?;
+                return Ok(existing);
+            }
+        }
+        self.seed_cell_source(intent, signature, source_code)
     }
 
     /// Compiles and registers a specific `src/cell.rs` implementation directly (useful for testing
@@ -215,8 +285,9 @@ impl NeuralRuntime {
         signature: &str,
         input_json: &str,
         is_repair: bool,
+        mut recovered_panic: Option<String>,
         start: Instant,
-    ) -> Result<InvokeResult, String> {
+    ) -> Result<RawInvokeResult, String> {
         let mut error_history = self
             .memory
             .get(cell_id)
@@ -242,7 +313,13 @@ impl NeuralRuntime {
                 error_history: &error_history,
             };
 
-            let synthesized_source = self.synthesizer.synthesize_source(&req)?;
+            let synthesized_source = self.synthesizer.synthesize_source(&req).map_err(|e| {
+                if let Some(ref panic_msg) = recovered_panic {
+                    format!("panic (-99): {panic_msg}; self-healing failed: {e}")
+                } else {
+                    e
+                }
+            })?;
             let candidate_version = base_version + 1;
 
             let compiled_so = match self.synthesizer.compile_cell(
@@ -313,9 +390,6 @@ impl NeuralRuntime {
                 .execute(cell_id, candidate_version, &compiled_so, input_json)
             {
                 Ok(exec_out) => {
-                    let output: Value = serde_json::from_str(&exec_out.payload).map_err(|e| {
-                        format!("Cell {cell_id} returned invalid JSON output: {e}")
-                    })?;
                     self.record_success(cell_id, true)?;
 
                     let path = if !is_repair && attempt == 1 {
@@ -327,16 +401,20 @@ impl NeuralRuntime {
                         }
                     };
 
-                    return Ok(InvokeResult {
+                    return Ok(RawInvokeResult {
                         cell_id: cell_id.to_string(),
                         version: candidate_version,
-                        output,
+                        output_json: exec_out.payload,
                         path,
                         exec_elapsed: exec_out.exec_elapsed,
                         elapsed: start.elapsed(),
+                        recovered_panic,
                     });
                 }
                 Err(exec_err) => {
+                    if let ExecError::Panic(ref m) = exec_err {
+                        recovered_panic = Some(m.clone());
+                    }
                     let invocations = self
                         .memory
                         .get(cell_id)
@@ -549,6 +627,111 @@ pub fn run(_input: Value) -> Result<Value, String> {
             big_res.output["blob"].as_str().map(str::len),
             Some(12000)
         );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v02_signal_bus_three_cell_pipeline_and_panic_resilience() {
+        use crate::bus::{demo_cells, PipelineStage, SignalBus};
+        use crate::signal::{Intent, Signal};
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v02_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        // Point to an unreachable port so panic resilience is verified without needing a live LLM.
+        let mut engine = NeuralRuntime::new(&test_dir)
+            .expect("init runtime")
+            .with_endpoint("http://127.0.0.1:1/v1/chat/completions");
+
+        let stage_a = demo_cells::optimizer_stage();
+        let stage_b = demo_cells::critique_stage();
+        let stage_c = demo_cells::synthesize_stage();
+
+        engine
+            .ensure_cell_source(&stage_a.intent, &stage_a.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("compile A");
+        engine
+            .ensure_cell_source(&stage_b.intent, &stage_b.signature, demo_cells::CRITIQUE_CELL_RS)
+            .expect("compile B");
+        engine
+            .ensure_cell_source(&stage_c.intent, &stage_c.signature, demo_cells::SYNTHESIZE_CELL_RS)
+            .expect("compile C");
+
+        let pipeline = vec![stage_a, stage_b, stage_c];
+        let mut bus = SignalBus::new();
+
+        // 1. Clean 3-cell chain A -> B -> C (no prior failures in bus).
+        let initial_payload = "plan:reduce_latency";
+        let sig1 = Signal::new(Intent::Optimization, initial_payload, 0.75, "test");
+        let res1 = bus
+            .dispatch_chain(&mut engine, &pipeline, sig1)
+            .expect("clean chain");
+
+        assert_ne!(res1.signal.payload, initial_payload);
+        assert_eq!(res1.signal.intent, Intent::Optimization);
+        assert!(res1.signal.payload.contains("success_rate=1.00"));
+        assert_eq!(res1.signal.history.len(), 3);
+        assert_eq!(bus.traces().len(), 3);
+
+        // 2. Panicking cell (-99) does NOT crash SignalBus and records a negative Trace (< -0.2).
+        let panic_stage = PipelineStage::new(
+            "faulty_probe",
+            "Deliberately panicking probe cell",
+            demo_cells::SIGNAL_SIGNATURE,
+        );
+        let panic_src = r#"use serde_json::Value;
+pub fn run(_input: Value) -> Result<Value, String> {
+    let v: Vec<u8> = Vec::new();
+    let _ = v[0];
+    Ok(Value::Null)
+}
+"#;
+        engine
+            .ensure_cell_source(&panic_stage.intent, &panic_stage.signature, panic_src)
+            .expect("compile faulty probe");
+
+        let mut probe_sig = Signal::new(Intent::Query, "probe", 0.80, "test");
+        let probe_report = bus
+            .dispatch_stage(&mut engine, &panic_stage, &mut probe_sig)
+            .expect("SignalBus must survive cell panic");
+        assert!(probe_report.recovered_from_panic);
+        let last_trace = bus.traces().last().expect("panic trace recorded");
+        assert!(
+            last_trace.confidence_delta < -0.2,
+            "expected negative confidence_delta < -0.2, got {}",
+            last_trace.confidence_delta
+        );
+
+        // 3. Second A -> B -> C chain now sees the negative trace in memory_context:
+        //    A lowers confidence (0.75 -> 0.40 < 0.5),
+        //    B switches intent Optimization -> Correction,
+        //    C computes success_rate from history (0/2 = 0.00).
+        let sig2 = Signal::new(Intent::Optimization, initial_payload, 0.75, "test");
+        let res2 = bus
+            .dispatch_chain(&mut engine, &pipeline, sig2)
+            .expect("adaptive chain");
+
+        assert_ne!(res2.signal.payload, initial_payload);
+        assert_eq!(res2.signal.intent, Intent::Correction);
+        assert!(
+            res2.signal.payload.contains("success_rate=0.00"),
+            "expected success_rate=0.00 in payload, got {}",
+            res2.signal.payload
+        );
+        assert_eq!(res2.signal.history.len(), 3);
+        // 3 (run1) + 1 (panic) + 3 (run2) = 7 traces recorded in bus
+        assert_eq!(bus.traces().len(), 7);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&test_dir);

@@ -55,15 +55,22 @@ impl std::fmt::Display for ExecError {
     }
 }
 
-#[derive(Default)]
 pub struct NativeRuntime {
     cache: HashMap<String, LoadedCell>,
+    scratch_buf: Vec<u8>,
+}
+
+impl Default for NativeRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NativeRuntime {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            scratch_buf: vec![0u8; INITIAL_OUT_BUF_CAP],
         }
     }
 
@@ -136,7 +143,9 @@ impl NativeRuntime {
         let func = self.ensure_loaded(cell_id, version, so_path)?;
         let input_bytes = input_json.as_bytes();
 
-        let mut out_buf = vec![0u8; INITIAL_OUT_BUF_CAP];
+        if self.scratch_buf.len() < INITIAL_OUT_BUF_CAP {
+            self.scratch_buf.resize(INITIAL_OUT_BUF_CAP, 0);
+        }
         let mut out_len: usize = 0;
 
         let abi_start = Instant::now();
@@ -144,8 +153,8 @@ impl NativeRuntime {
             func(
                 input_bytes.as_ptr(),
                 input_bytes.len(),
-                out_buf.as_mut_ptr(),
-                out_buf.len(),
+                self.scratch_buf.as_mut_ptr(),
+                self.scratch_buf.len(),
                 &mut out_len,
             )
         };
@@ -159,14 +168,16 @@ impl NativeRuntime {
                 });
             }
 
-            out_buf = vec![0u8; required];
+            if self.scratch_buf.len() < required {
+                self.scratch_buf.resize(required, 0);
+            }
             out_len = 0;
             status = unsafe {
                 func(
                     input_bytes.as_ptr(),
                     input_bytes.len(),
-                    out_buf.as_mut_ptr(),
-                    out_buf.len(),
+                    self.scratch_buf.as_mut_ptr(),
+                    self.scratch_buf.len(),
                     &mut out_len,
                 )
             };
@@ -180,8 +191,8 @@ impl NativeRuntime {
         }
         let exec_elapsed = abi_start.elapsed();
 
-        let written = out_len.min(out_buf.len());
-        let payload = String::from_utf8_lossy(&out_buf[..written]).to_string();
+        let written = out_len.min(self.scratch_buf.len());
+        let payload = String::from_utf8_lossy(&self.scratch_buf[..written]).to_string();
 
         match status {
             0 => Ok(ExecOutput {

@@ -1,12 +1,11 @@
+use neural_invoke::bus::{demo_cells, PipelineStage, SignalBus};
+use neural_invoke::signal::{Intent, Signal};
 use neural_invoke::NeuralRuntime;
-use serde_json::json;
+use std::time::Duration;
 
 fn main() {
     if let Err(err) = run_demo() {
         eprintln!("\n[ERROR] {err}");
-        eprintln!(
-            "Hint: Ensure local llama-server is running at http://127.0.0.1:8080/v1/chat/completions"
-        );
         std::process::exit(1);
     }
 }
@@ -14,80 +13,164 @@ fn main() {
 fn run_demo() -> Result<(), String> {
     let mut engine = NeuralRuntime::new(".neural_invoke")?;
 
-    println!("=== neural-invoke v0.1 CLI Demo ===\n");
+    println!("=== neural-invoke v0.2: Inline SignalBus + Meaning Protocol Demo ===\n");
 
-    // 1. Cold Path: synthesize & compile a new cell
-    let stats_intent = "Compute the mean and population standard deviation of a numeric vector";
-    let stats_sig = "{ values: number[] } -> { mean: number, std: number }";
-    let input_1 = json!({ "values": [10.0, 20.0, 30.0, 40.0, 50.0] });
+    let stage_a = demo_cells::optimizer_stage();
+    let stage_b = demo_cells::critique_stage();
+    let stage_c = demo_cells::synthesize_stage();
 
-    println!("[1/3] Invoking cell (Cold Path expected on first run)...");
-    let cold = engine.invoke(stats_intent, stats_sig, &input_1)?;
+    println!("[Setup] Ensuring 3 compiled perspective cells (optimizer -> critique -> synthesize)...");
+    let rec_a = engine.ensure_cell_source(
+        &stage_a.intent,
+        &stage_a.signature,
+        demo_cells::OPTIMIZER_CELL_RS,
+    )?;
+    let rec_b = engine.ensure_cell_source(
+        &stage_b.intent,
+        &stage_b.signature,
+        demo_cells::CRITIQUE_CELL_RS,
+    )?;
+    let rec_c = engine.ensure_cell_source(
+        &stage_c.intent,
+        &stage_c.signature,
+        demo_cells::SYNTHESIZE_CELL_RS,
+    )?;
     println!(
-        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  c_abi   : {} µs\n  total   : {:.2?}\n  output  : {}\n",
-        cold.cell_id,
-        cold.version,
-        cold.path,
-        cold.exec_elapsed.as_micros(),
-        cold.elapsed,
-        cold.output
+        "  A (optimizer)  : {} (v{})\n  B (critique)   : {} (v{})\n  C (synthesize) : {} (v{})\n",
+        rec_a.id, rec_a.version, rec_b.id, rec_b.version, rec_c.id, rec_c.version
     );
 
-    // 2. Hot Path: reuse cached in-memory Library handle (microsecond-level execution)
-    let input_2 = json!({ "values": [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] });
-    println!("[2/3] Invoking same cell again (Hot Path via in-memory Library cache)...");
-    let hot = engine.invoke(stats_intent, stats_sig, &input_2)?;
-    println!(
-        "  cell_id : {}\n  version : v{}\n  path    : {:?}\n  c_abi   : {} µs ({:.2?})\n  total   : {} µs ({:.2?})\n  output  : {}",
-        hot.cell_id,
-        hot.version,
-        hot.path,
-        hot.exec_elapsed.as_micros(),
-        hot.exec_elapsed,
-        hot.elapsed.as_micros(),
-        hot.elapsed,
-        hot.output
+    let pipeline = vec![stage_a, stage_b, stage_c];
+    let mut bus = SignalBus::new();
+
+    // 1. Clean 3-cell chain (no prior failures in SignalBus)
+    let input_payload = "task:optimize_query_plan";
+    let signal_1 = Signal::new(Intent::Optimization, input_payload, 0.75, "cli_demo");
+    println!("[1/4] Clean 3-cell chain A -> B -> C (no prior failures)...");
+    let res_1 = bus.dispatch_chain(&mut engine, &pipeline, signal_1)?;
+    print_chain_summary(&res_1, bus.traces().len());
+
+    // 2. Panic (-99) resilience inside SignalBus (triggers Self-Healing or records negative Trace)
+    let panic_stage = PipelineStage::new(
+        "faulty_probe",
+        "Return Signal unchanged without panicking; guard against empty input",
+        demo_cells::SIGNAL_SIGNATURE,
     );
-
-    if hot.elapsed.as_nanos() > 0 {
-        let speedup = cold.elapsed.as_secs_f64() / hot.elapsed.as_secs_f64();
-        println!("  speedup : {:.1}x faster than Cold Path\n", speedup);
-    } else {
-        println!();
-    }
-
-    // 3. Self-Healing: seed a deliberately panicking cell and watch runtime catch -99 and repair it
-    let safe_div_intent =
-        "Return the first element of values divided by divisor; if values is empty or divisor is 0, return { \"result\": 0.0, \"warning\": \"...\" } without panicking";
-    let safe_div_sig = "{ values: number[], divisor: number } -> { result: number, warning?: string }";
-
-    let faulty_source = r#"use serde_json::{json, Value};
-
-pub fn run(input: Value) -> Result<Value, String> {
-    let vals = input["values"].as_array().unwrap();
-    let first = vals[0].as_f64().unwrap();
-    let divisor = input["divisor"].as_f64().unwrap();
-    Ok(json!({ "result": first / divisor }))
+    let faulty_src = r#"use serde_json::Value;
+pub fn run(_input: Value) -> Result<Value, String> {
+    let empty: Vec<u8> = Vec::new();
+    let _ = empty[0];
+    Ok(Value::Null)
 }
 "#;
-
-    println!("[3/3] Demonstrating Self-Healing (seeding faulty cell that panics on empty values)...");
-    let seeded = engine.seed_cell_source(safe_div_intent, safe_div_sig, faulty_source)?;
-    println!("  seeded  : {} (v{})", seeded.id, seeded.version);
-
-    let edge_input = json!({ "values": [], "divisor": 0.0 });
-    let healed = engine.invoke(safe_div_intent, safe_div_sig, &edge_input)?;
+    let rec_p = engine.seed_cell_source(&panic_stage.intent, &panic_stage.signature, faulty_src)?;
     println!(
-        "  cell_id : {}\n  version : v{} (repaired from v{})\n  path    : {:?}\n  c_abi   : {} µs\n  total   : {:.2?}\n  output  : {}",
-        healed.cell_id,
-        healed.version,
-        seeded.version,
-        healed.path,
-        healed.exec_elapsed.as_micros(),
-        healed.elapsed,
-        healed.output
+        "[2/4] Dispatching panicking cell {} (v{}) through SignalBus (-99 resilience)...",
+        rec_p.id, rec_p.version
     );
+    let mut probe_sig = Signal::new(Intent::Query, "health_probe", 0.80, "cli_demo");
+    let probe_rep = bus.dispatch_stage(&mut engine, &panic_stage, &mut probe_sig)?;
+    let latest_trace = bus.traces().last().expect("bus must record trace");
+    println!(
+        "  recovered_from_panic : {}\n  path                 : {:?}\n  recorded_trace       : action=\"{}\", delta={:+.2}\n  bus_total_traces     : {}\n",
+        probe_rep.recovered_from_panic,
+        probe_rep.path,
+        latest_trace.action,
+        latest_trace.confidence_delta,
+        bus.traces().len()
+    );
+
+    // 3. Adaptive 3-cell chain A -> B -> C with prior failure trace in SignalBus memory_context
+    let signal_2 = Signal::new(Intent::Optimization, input_payload, 0.75, "cli_demo");
+    println!("[3/4] Adaptive 3-cell chain A -> B -> C (memory_context contains prior -99 failure)...");
+    let res_2 = bus.dispatch_chain(&mut engine, &pipeline, signal_2)?;
+    print_chain_summary(&res_2, bus.traces().len());
+
+    // 4. Warm 3-cell single-threaded benchmark (100 iterations)
+    let iters = 100usize;
+    let mut c_abi_samples = Vec::with_capacity(iters);
+    let mut total_samples = Vec::with_capacity(iters);
+    let mut bench_bus = SignalBus::new();
+
+    // Warm up 1 iteration
+    let _ = bench_bus.dispatch_chain(
+        &mut engine,
+        &pipeline,
+        Signal::new(Intent::Optimization, input_payload, 0.75, "bench"),
+    )?;
+
+    for _ in 0..iters {
+        bench_bus.clear();
+        let r = bench_bus.dispatch_chain(
+            &mut engine,
+            &pipeline,
+            Signal::new(Intent::Optimization, input_payload, 0.75, "bench"),
+        )?;
+        c_abi_samples.push(r.total_c_abi_elapsed);
+        total_samples.push(r.total_elapsed);
+    }
+    c_abi_samples.sort();
+    total_samples.sort();
+
+    let min_c_abi = c_abi_samples[0];
+    let med_c_abi = c_abi_samples[iters / 2];
+    let min_total = total_samples[0];
+    let med_total = total_samples[iters / 2];
+
+    println!("[4/4] Warm 3-cell inline SignalBus benchmark ({iters} single-threaded runs):");
+    println!(
+        "  3x C-ABI sum : min = {:.2?}, median = {:.2?}",
+        min_c_abi, med_c_abi
+    );
+    println!(
+        "  Total inline : min = {:.2?}, median = {:.2?}\n",
+        min_total, med_total
+    );
+
+    // Verification checklist
+    let diff_output = res_2.signal.payload != input_payload;
+    let b_flipped_intent = res_2.signal.intent == Intent::Correction;
+    let c_has_success_rate = res_2.signal.payload.contains("success_rate=");
+    let fast_chain = med_total < Duration::from_micros(50);
+    let all_recorded = res_2.signal.history.len() == 3 && bus.traces().len() >= 7;
+    let panic_survived = probe_rep.recovered_from_panic;
+
+    println!("=== Verification Checklist ===");
+    println!("  [{}] A -> B -> C output differs from initial input", mark(diff_output));
+    println!("  [{}] B flipped intent Optimization -> Correction when confidence < 0.5", mark(b_flipped_intent));
+    println!("  [{}] C computed success_rate from history", mark(c_has_success_rate));
+    println!(
+        "  [{}] Warm 3-cell chain runs in microseconds (median total: {:.2?}, c_abi: {:.2?})",
+        mark(fast_chain),
+        med_total,
+        med_c_abi
+    );
+    println!("  [{}] Every cell recorded a Trace into SignalBus", mark(all_recorded));
+    println!("  [{}] Cell panic (-99) survived without crashing SignalBus", mark(panic_survived));
 
     engine.flush_memory()?;
     Ok(())
+}
+
+fn print_chain_summary(res: &neural_invoke::bus::ChainResult, bus_traces: usize) {
+    println!("  final intent     : {:?}", res.signal.intent);
+    println!("  final confidence : {:.2}", res.signal.confidence);
+    println!("  final payload    : {}", res.signal.payload);
+    println!("  history traces   : {}", res.signal.history.len());
+    println!("  bus total traces : {}", bus_traces);
+    println!(
+        "  latency          : c_abi={:.2?}, total={:.2?}",
+        res.total_c_abi_elapsed, res.total_elapsed
+    );
+    for st in &res.stages {
+        println!(
+            "    - {:<10} c_abi={:>6.2?}  stage={:>6.2?}  path={:?}",
+            st.stage_name, st.exec_elapsed, st.stage_elapsed, st.path
+        );
+    }
+    println!();
+}
+
+fn mark(ok: bool) -> char {
+    if ok { 'x' } else { ' ' }
 }

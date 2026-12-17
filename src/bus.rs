@@ -1,0 +1,469 @@
+use crate::memory::NeuronMemory;
+use crate::signal::{now_us, Signal, Trace};
+use crate::{ExecutionPath, NeuralRuntime};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_CONTEXT_WINDOW: usize = 32;
+
+/// Declarative stage in an inline `SignalBus` pipeline.
+#[derive(Debug, Clone)]
+pub struct PipelineStage {
+    pub name: String,
+    pub intent: String,
+    pub signature: String,
+}
+
+impl PipelineStage {
+    pub fn new(
+        name: impl Into<String>,
+        intent: impl Into<String>,
+        signature: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            intent: intent.into(),
+            signature: signature.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StageReport {
+    pub stage_name: String,
+    pub cell_id: String,
+    pub version: u32,
+    pub path: ExecutionPath,
+    pub exec_elapsed: Duration,
+    pub stage_elapsed: Duration,
+    pub recovered_from_panic: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainResult {
+    pub signal: Signal,
+    pub stages: Vec<StageReport>,
+    pub total_c_abi_elapsed: Duration,
+    pub total_elapsed: Duration,
+}
+
+/// Single-threaded, synchronous inline SignalBus for routing `Signal` envelopes across
+/// compiled C-ABI `.so` cells without passing raw bus pointers across the FFI boundary.
+#[derive(Debug, Clone)]
+pub struct SignalBus {
+    traces: Vec<Trace>,
+    context_window: usize,
+}
+
+impl Default for SignalBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignalBus {
+    pub fn new() -> Self {
+        Self {
+            traces: Vec::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+        }
+    }
+
+    pub fn with_context_window(mut self, window: usize) -> Self {
+        self.context_window = window;
+        self
+    }
+
+    /// Mandatory trace recorder called by the orchestrator after every cell invocation
+    /// (both successful calls and caught `-99` panics).
+    pub fn record(&mut self, trace: Trace) {
+        self.traces.push(trace);
+    }
+
+    pub fn traces(&self) -> &[Trace] {
+        &self.traces
+    }
+
+    pub fn clear(&mut self) {
+        self.traces.clear();
+    }
+
+    /// Packs the most recent relevant `Trace` entries for injection into `Signal.memory_context`
+    /// prior to crossing the C-ABI JSON boundary.
+    pub fn recent_context(&self) -> Vec<Trace> {
+        if self.traces.len() <= self.context_window {
+            self.traces.clone()
+        } else {
+            self.traces[self.traces.len() - self.context_window..].to_vec()
+        }
+    }
+
+    /// Dispatches a `Signal` synchronously through an ordered list of stages in a single thread.
+    pub fn dispatch_chain(
+        &mut self,
+        engine: &mut NeuralRuntime,
+        stages: &[PipelineStage],
+        mut signal: Signal,
+    ) -> Result<ChainResult, String> {
+        let chain_start = Instant::now();
+        let mut reports = Vec::with_capacity(stages.len());
+        let mut total_c_abi = Duration::ZERO;
+
+        for stage in stages {
+            let report = self.dispatch_stage(engine, stage, &mut signal)?;
+            total_c_abi += report.exec_elapsed;
+            reports.push(report);
+        }
+
+        Ok(ChainResult {
+            signal,
+            stages: reports,
+            total_c_abi_elapsed: total_c_abi,
+            total_elapsed: chain_start.elapsed(),
+        })
+    }
+
+    /// Dispatches a single stage: injects `memory_context`, invokes the cell over C-ABI JSON,
+    /// guarantees `confidence` & `history` continuity, and calls `self.record(trace)`.
+    ///
+    /// If the cell panics (`-99`), the panic never crashes `SignalBus`:
+    /// - `NeuralRuntime` attempts Self-Healing first.
+    /// - Any caught panic is recorded as a negative `Trace` (`confidence_delta < -0.2`).
+    /// - If Self-Healing cannot complete (e.g., offline), the bus degrades `signal.confidence`,
+    ///   appends the negative `Trace` to `signal.history` and `self.traces`, and keeps the chain alive.
+    pub fn dispatch_stage(
+        &mut self,
+        engine: &mut NeuralRuntime,
+        stage: &PipelineStage,
+        signal: &mut Signal,
+    ) -> Result<StageReport, String> {
+        let stage_start = Instant::now();
+        let cell_id = NeuronMemory::compute_cell_id(&stage.intent, &stage.signature);
+
+        // Pack relevant bus history into Signal.memory_context before crossing C-ABI.
+        signal.memory_context = self.recent_context();
+
+        let prev_history_len = signal.history.len();
+        let prev_confidence = signal.confidence;
+
+        let input_json = serde_json::to_string(signal)
+            .map_err(|e| format!("Failed to serialize Signal for stage {}: {e}", stage.name))?;
+
+        match engine.invoke_raw_json(&stage.intent, &stage.signature, &input_json) {
+            Ok(raw) => {
+                // If the cell panicked and was self-healed during this call, record the panic trace first.
+                let recovered_from_panic = if let Some(panic_msg) = raw.recovered_panic {
+                    let panic_trace = Trace {
+                        cell_id: raw.cell_id.clone(),
+                        action: format!("{}:panic_recovered(-99): {}", stage.name, panic_msg),
+                        confidence_delta: -0.35,
+                        timestamp_us: now_us(),
+                    };
+                    self.record(panic_trace);
+                    true
+                } else {
+                    false
+                };
+
+                let mut next_signal: Signal =
+                    serde_json::from_str(&raw.output_json).map_err(|e| {
+                        format!(
+                            "Stage {} ({}) returned invalid Signal JSON: {e}",
+                            stage.name, raw.cell_id
+                        )
+                    })?;
+
+                // Preserve prior history if a cell inadvertently dropped it.
+                if next_signal.history.len() < prev_history_len {
+                    let mut merged = std::mem::take(&mut signal.history);
+                    merged.extend(next_signal.history);
+                    next_signal.history = merged;
+                }
+
+                // Clamp confidence to [0.0, 1.0].
+                next_signal.confidence = next_signal.confidence.clamp(0.0, 1.0);
+
+                // Mandatory bus.record(trace) for every new trace produced by this cell.
+                if next_signal.history.len() > prev_history_len {
+                    for trace in &next_signal.history[prev_history_len..] {
+                        self.record(trace.clone());
+                    }
+                } else {
+                    let synthesized_trace = Trace {
+                        cell_id: raw.cell_id.clone(),
+                        action: format!("{}:exec", stage.name),
+                        confidence_delta: next_signal.confidence - prev_confidence,
+                        timestamp_us: now_us(),
+                    };
+                    next_signal.history.push(synthesized_trace.clone());
+                    self.record(synthesized_trace);
+                }
+
+                *signal = next_signal;
+
+                Ok(StageReport {
+                    stage_name: stage.name.clone(),
+                    cell_id: raw.cell_id,
+                    version: raw.version,
+                    path: raw.path,
+                    exec_elapsed: raw.exec_elapsed,
+                    stage_elapsed: stage_start.elapsed(),
+                    recovered_from_panic,
+                })
+            }
+            Err(err_msg) => {
+                // Never crash SignalBus on cell panic (-99) or exhausted self-healing:
+                // record a negative Trace in both Signal.history and SignalBus.
+                let is_panic = err_msg.contains("-99") || err_msg.contains("panic");
+                let delta = if is_panic { -0.4 } else { -0.3 };
+                let action = if is_panic {
+                    format!("{}:panic(-99): {}", stage.name, err_msg)
+                } else {
+                    format!("{}:error: {}", stage.name, err_msg)
+                };
+
+                let fail_trace = Trace {
+                    cell_id: cell_id.clone(),
+                    action,
+                    confidence_delta: delta,
+                    timestamp_us: now_us(),
+                };
+                signal.push_trace(fail_trace.clone());
+                self.record(fail_trace);
+
+                let version = engine.memory.get(&cell_id).map(|r| r.version).unwrap_or(0);
+                Ok(StageReport {
+                    stage_name: stage.name.clone(),
+                    cell_id,
+                    version,
+                    path: ExecutionPath::Hot,
+                    exec_elapsed: Duration::ZERO,
+                    stage_elapsed: stage_start.elapsed(),
+                    recovered_from_panic: true,
+                })
+            }
+        }
+    }
+}
+
+/// Canonical 3-cell perspective pipeline (`optimizer -> critique -> synthesize`) definitions
+/// and reference safe Rust implementations for v0.2 verification.
+pub mod demo_cells {
+    use super::PipelineStage;
+
+    pub const SIGNAL_SIGNATURE: &str =
+        "Signal { intent, payload, confidence, origin, history, memory_context } -> Signal";
+
+    pub fn optimizer_stage() -> PipelineStage {
+        PipelineStage::new(
+            "optimizer",
+            "Inspect Signal.memory_context; if any prior trace has confidence_delta < -0.2, reduce confidence by 0.35 and append a Trace, otherwise optimize payload and boost confidence by 0.05",
+            SIGNAL_SIGNATURE,
+        )
+    }
+
+    pub fn critique_stage() -> PipelineStage {
+        PipelineStage::new(
+            "critique",
+            "Inspect Signal.intent and Signal.confidence; if intent is Optimization and confidence < 0.5, switch intent to Correction and append a Trace",
+            SIGNAL_SIGNATURE,
+        )
+    }
+
+    pub fn synthesize_stage() -> PipelineStage {
+        PipelineStage::new(
+            "synthesize",
+            "Compute success_rate from Signal.history (fraction of traces with confidence_delta >= 0.0), enrich Signal.payload with synthesis summary and success_rate, update confidence, and append a Trace",
+            SIGNAL_SIGNATURE,
+        )
+    }
+
+    pub const OPTIMIZER_CELL_RS: &str = r#"use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+enum Intent {
+    Query,
+    Synthesis,
+    Correction,
+    Optimization,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Trace {
+    cell_id: String,
+    action: String,
+    confidence_delta: f64,
+    timestamp_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Signal {
+    intent: Intent,
+    payload: String,
+    confidence: f64,
+    origin: String,
+    history: Vec<Trace>,
+    memory_context: Vec<Trace>,
+}
+
+pub fn run(input: Value) -> Result<Value, String> {
+    let mut sig: Signal = serde_json::from_value(input).map_err(|e| format!("bad Signal: {e}"))?;
+    let prior_failures = sig
+        .memory_context
+        .iter()
+        .filter(|t| t.confidence_delta < -0.2)
+        .count();
+
+    let (action, delta) = if prior_failures > 0 {
+        sig.payload = format!(
+            "{} | [optimizer:detected_{}_prior_failure(s)]",
+            sig.payload, prior_failures
+        );
+        ("optimizer:penalize_prior_failures".to_string(), -0.35)
+    } else {
+        sig.payload = format!("{} | [optimizer:tuned]", sig.payload);
+        ("optimizer:tune".to_string(), 0.05)
+    };
+
+    sig.confidence = (sig.confidence + delta).clamp(0.0, 1.0);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    sig.history.push(Trace {
+        cell_id: "optimizer".to_string(),
+        action,
+        confidence_delta: delta,
+        timestamp_us: ts,
+    });
+
+    serde_json::to_value(&sig).map_err(|e| format!("serialize error: {e}"))
+}
+"#;
+
+    pub const CRITIQUE_CELL_RS: &str = r#"use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+enum Intent {
+    Query,
+    Synthesis,
+    Correction,
+    Optimization,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Trace {
+    cell_id: String,
+    action: String,
+    confidence_delta: f64,
+    timestamp_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Signal {
+    intent: Intent,
+    payload: String,
+    confidence: f64,
+    origin: String,
+    history: Vec<Trace>,
+    memory_context: Vec<Trace>,
+}
+
+pub fn run(input: Value) -> Result<Value, String> {
+    let mut sig: Signal = serde_json::from_value(input).map_err(|e| format!("bad Signal: {e}"))?;
+
+    let (action, delta) = if sig.intent == Intent::Optimization && sig.confidence < 0.5 {
+        sig.intent = Intent::Correction;
+        sig.payload = format!("{} | [critique:escalated_to_Correction]", sig.payload);
+        ("critique:escalate_to_correction".to_string(), -0.05)
+    } else {
+        sig.payload = format!("{} | [critique:approved]", sig.payload);
+        ("critique:approve".to_string(), 0.05)
+    };
+
+    sig.confidence = (sig.confidence + delta).clamp(0.0, 1.0);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    sig.history.push(Trace {
+        cell_id: "critique".to_string(),
+        action,
+        confidence_delta: delta,
+        timestamp_us: ts,
+    });
+
+    serde_json::to_value(&sig).map_err(|e| format!("serialize error: {e}"))
+}
+"#;
+
+    pub const SYNTHESIZE_CELL_RS: &str = r#"use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+enum Intent {
+    Query,
+    Synthesis,
+    Correction,
+    Optimization,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Trace {
+    cell_id: String,
+    action: String,
+    confidence_delta: f64,
+    timestamp_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Signal {
+    intent: Intent,
+    payload: String,
+    confidence: f64,
+    origin: String,
+    history: Vec<Trace>,
+    memory_context: Vec<Trace>,
+}
+
+pub fn run(input: Value) -> Result<Value, String> {
+    let mut sig: Signal = serde_json::from_value(input).map_err(|e| format!("bad Signal: {e}"))?;
+
+    let total = sig.history.len();
+    let successes = sig
+        .history
+        .iter()
+        .filter(|t| t.confidence_delta >= 0.0)
+        .count();
+    let success_rate = if total == 0 {
+        1.0
+    } else {
+        successes as f64 / total as f64
+    };
+
+    let delta = if success_rate >= 0.5 { 0.10 } else { -0.05 };
+    sig.confidence = (sig.confidence + delta).clamp(0.0, 1.0);
+    sig.payload = format!(
+        "{} | [synthesize:intent={:?},success_rate={:.2},confidence={:.2}]",
+        sig.payload, sig.intent, success_rate, sig.confidence
+    );
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    sig.history.push(Trace {
+        cell_id: "synthesize".to_string(),
+        action: format!("synthesize:success_rate={:.2}", success_rate),
+        confidence_delta: delta,
+        timestamp_us: ts,
+    });
+
+    serde_json::to_value(&sig).map_err(|e| format!("serialize error: {e}"))
+}
+"#;
+}
