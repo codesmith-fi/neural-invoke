@@ -92,3 +92,9 @@ cargo test
 ```
 
 Testi ajaa kaikki 18 tiedostoa läpi, varmistaa että kierrokset 1–2 onnistuvat `v1`-solulla, kierroksen 3 `api_a` laukaisee `-99`-paniikin ja hot-swapin, ja loput kierrokset normalisoituvat oikein.
+
+---
+
+> **Ydinajatus pähkinänkuoressa:**
+> - **Hot Path** pyörii natiivina Rust-koodina (`.so`) mikrosekunneissa ilman LLM-kutsuja.
+> - **Cold Path** (paikallinen LLM) herää vasta skeemamuutoksen (`PANIC (-99)`) osuessa kohdalle, validoi uuden solun `shadow_test`:illä ja vaihtaa sen lennosta (`v1 → v2 → v3`).
