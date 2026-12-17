@@ -3,12 +3,44 @@ use neural_invoke::meta::{
     analyze_worst_cell, attempt_hot_swap, synthesize_cell_logic, validate_llm_output,
     wrap_and_compile, HotSwapOutcome, MetaSolveRequest,
 };
+use neural_invoke::observe::{inspect_dir, DEFAULT_RECENT_LIMIT};
 use neural_invoke::signal::{Intent, Signal};
 use neural_invoke::NeuralRuntime;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--status" || a == "--inspect") {
+        let mut dir = PathBuf::from(".neural_invoke");
+        let mut limit = DEFAULT_RECENT_LIMIT;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--dir" && i + 1 < args.len() {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            } else if args[i] == "--limit" && i + 1 < args.len() {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    limit = n;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        match inspect_dir(&dir, limit) {
+            Ok(report) => {
+                print!("{report}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("[ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if let Err(err) = run_demo() {
         eprintln!("\n[ERROR] {err}");
         std::process::exit(1);

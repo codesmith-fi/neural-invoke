@@ -1,0 +1,588 @@
+use crate::memory::CellRecord;
+use crate::meta::{CellGuardState, CellGuardStatus, META_GUARD_FILENAME};
+use crate::signal::Trace;
+use crate::bus::TRACES_FILENAME;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_RECENT_LIMIT: usize = 10;
+
+#[derive(Debug, Default, Deserialize)]
+struct MemoryFileView {
+    #[serde(default)]
+    cells: HashMap<String, CellRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MetaGuardFileView {
+    #[serde(default = "default_cooldown")]
+    cooldown_secs: u64,
+    #[serde(default)]
+    cells: HashMap<String, CellGuardState>,
+}
+
+fn default_cooldown() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone)]
+pub struct CellObservability {
+    pub id: String,
+    pub role: String,
+    pub version: u32,
+    pub archived_versions: Vec<u32>,
+    pub invocations: u64,
+    pub failures: u64,
+    pub guard_status: CellGuardStatus,
+    pub consecutive_failures: u32,
+    pub cooldown_remaining_secs: u64,
+    pub probation_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TraceSummary {
+    pub total_traces: usize,
+    pub panic_count: usize,
+    pub hot_swap_count: usize,
+    pub probation_rollback_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DagRoutingStats {
+    pub optimizer_hits: usize,
+    pub critique_hits: usize,
+    pub synthesize_hits: usize,
+    pub remediate_hits: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObserveSnapshot {
+    pub base_dir: String,
+    pub memory_present: bool,
+    pub meta_guard_present: bool,
+    pub traces_present: bool,
+    pub cells: Vec<CellObservability>,
+    pub trace_summary: TraceSummary,
+    pub dag_stats: DagRoutingStats,
+    pub traces: Vec<Trace>,
+}
+
+/// Strictly read-only loader for `.neural_invoke/{memory.json, meta_guard.json, traces.jsonl}`.
+/// Never writes to disk and handles missing or empty files gracefully without panicking.
+pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // 1. Read memory.json (read-only)
+    let memory_path = base_dir.join("memory.json");
+    let (memory_present, mem_view) = if memory_path.exists() {
+        let raw = fs::read_to_string(&memory_path)
+            .map_err(|e| format!("Failed to read {}: {e}", memory_path.display()))?;
+        if raw.trim().is_empty() {
+            (true, MemoryFileView::default())
+        } else {
+            let parsed: MemoryFileView = serde_json::from_str(&raw)
+                .map_err(|e| format!("Failed to parse {}: {e}", memory_path.display()))?;
+            (true, parsed)
+        }
+    } else {
+        (false, MemoryFileView::default())
+    };
+
+    // 2. Read meta_guard.json (read-only)
+    let guard_path = base_dir.join(META_GUARD_FILENAME);
+    let (meta_guard_present, guard_view) = if guard_path.exists() {
+        let raw = fs::read_to_string(&guard_path)
+            .map_err(|e| format!("Failed to read {}: {e}", guard_path.display()))?;
+        if raw.trim().is_empty() {
+            (true, MetaGuardFileView::default())
+        } else {
+            let parsed: MetaGuardFileView = serde_json::from_str(&raw)
+                .map_err(|e| format!("Failed to parse {}: {e}", guard_path.display()))?;
+            (true, parsed)
+        }
+    } else {
+        (false, MetaGuardFileView::default())
+    };
+
+    // 3. Read traces.jsonl (read-only)
+    let traces_path = base_dir.join(TRACES_FILENAME);
+    let mut traces = Vec::new();
+    let traces_present = if traces_path.exists() {
+        let raw = fs::read_to_string(&traces_path)
+            .map_err(|e| format!("Failed to read {}: {e}", traces_path.display()))?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(trace) = serde_json::from_str::<Trace>(trimmed) {
+                traces.push(trace);
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    // Discover archived .so versions on disk (read-only)
+    let disk_versions = scan_bin_versions(&base_dir.join("bin"));
+
+    // Summarize traces & DAG routing
+    let mut trace_summary = TraceSummary {
+        total_traces: traces.len(),
+        ..TraceSummary::default()
+    };
+    let mut dag_stats = DagRoutingStats::default();
+    let mut inferred_roles: HashMap<String, String> = HashMap::new();
+
+    for t in &traces {
+        if let Some(role) = t.action.split(':').next() {
+            if !role.is_empty() {
+                inferred_roles
+                    .entry(t.cell_id.clone())
+                    .or_insert_with(|| role.to_string());
+            }
+        }
+
+        if t.action.contains("-99") || t.action.contains("panic") {
+            trace_summary.panic_count += 1;
+        }
+        if t.action.contains("meta_hot_swap") {
+            trace_summary.hot_swap_count += 1;
+        }
+        if t.action.contains("probation_auto_rollback") {
+            trace_summary.probation_rollback_count += 1;
+        }
+
+        let is_meta_event = t.action.contains("meta_") || t.action.contains("probation_");
+        if !is_meta_event {
+            if t.action.starts_with("optimizer:") || t.cell_id == "optimizer" {
+                dag_stats.optimizer_hits += 1;
+            } else if t.action.starts_with("critique:") || t.cell_id == "critique" {
+                dag_stats.critique_hits += 1;
+            } else if t.action.starts_with("synthesize:") || t.cell_id == "synthesize" {
+                dag_stats.synthesize_hits += 1;
+            } else if t.action.starts_with("remediate:") || t.cell_id == "remediate" {
+                dag_stats.remediate_hits += 1;
+            }
+        }
+    }
+
+    // Build per-cell observability view
+    let mut cell_ids: Vec<String> = mem_view.cells.keys().cloned().collect();
+    for gid in guard_view.cells.keys() {
+        if !mem_view.cells.contains_key(gid) {
+            cell_ids.push(gid.clone());
+        }
+    }
+    cell_ids.sort();
+
+    let mut cells = Vec::with_capacity(cell_ids.len());
+    for id in cell_ids {
+        let mem_rec = mem_view.cells.get(&id);
+        let guard_rec = guard_view.cells.get(&id);
+
+        let version = mem_rec.map(|r| r.version).unwrap_or(0);
+        let invocations = mem_rec.map(|r| r.invocations).unwrap_or(0);
+        let failures = mem_rec.map(|r| r.failures).unwrap_or(0);
+        let role = inferred_roles
+            .get(&id)
+            .cloned()
+            .or_else(|| mem_rec.map(|r| infer_role_from_intent(&r.intent)))
+            .unwrap_or_else(|| "cell".to_string());
+
+        let mut archived_versions: Vec<u32> = disk_versions
+            .get(&id)
+            .map(|vs| vs.iter().copied().filter(|&v| v != version).collect())
+            .unwrap_or_default();
+        if let Some(prob) = guard_rec.and_then(|g| g.probation.as_ref()) {
+            if !archived_versions.contains(&prob.archived.version) {
+                archived_versions.push(prob.archived.version);
+            }
+        }
+        archived_versions.sort_unstable();
+
+        let guard_status = guard_rec
+            .map(|g| g.status)
+            .unwrap_or(CellGuardStatus::Active);
+        let consecutive_failures = guard_rec.map(|g| g.consecutive_failures).unwrap_or(0);
+        let cooldown_remaining_secs = guard_rec
+            .and_then(|g| g.last_attempt_epoch_secs)
+            .map(|last| guard_view.cooldown_secs.saturating_sub(now_secs.saturating_sub(last)))
+            .unwrap_or(0);
+        let probation_summary = guard_rec.and_then(|g| g.probation.as_ref()).map(|p| {
+            format!(
+                "v{} (rollback->v{}, rem={}, panics={}/{})",
+                p.candidate_version, p.archived.version, p.remaining_runs, p.panic_count, p.max_panics
+            )
+        });
+
+        cells.push(CellObservability {
+            id,
+            role,
+            version,
+            archived_versions,
+            invocations,
+            failures,
+            guard_status,
+            consecutive_failures,
+            cooldown_remaining_secs,
+            probation_summary,
+        });
+    }
+
+    Ok(ObserveSnapshot {
+        base_dir: base_dir.display().to_string(),
+        memory_present,
+        meta_guard_present,
+        traces_present,
+        cells,
+        trace_summary,
+        dag_stats,
+        traces,
+    })
+}
+
+/// Renders a clean, read-only terminal observability report.
+pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
+    let mut out = String::new();
+    out.push_str("=== neural-invoke v0.4b Read-Only Status / Observability ===\n");
+    out.push_str(&format!(
+        "Directory : {}  [memory.json: {}, meta_guard.json: {}, traces.jsonl: {}]\n\n",
+        snap.base_dir,
+        yes_no(snap.memory_present),
+        yes_no(snap.meta_guard_present),
+        yes_no(snap.traces_present),
+    ));
+
+    // Section 1: Cells & MetaGuard state
+    out.push_str("1. Cells & MetaGuard State\n");
+    if snap.cells.is_empty() {
+        out.push_str("   (no cells found)\n\n");
+    } else {
+        out.push_str(&format!(
+            "   {:<22} {:<13} {:<5} {:<12} {:<10} {:<6} {:<9} {}\n",
+            "CELL_ID", "ROLE", "VER", "ARCHIVED", "STATUS", "FAILS", "COOLDOWN", "PROBATION"
+        ));
+        for c in &snap.cells {
+            let archived_str = if c.archived_versions.is_empty() {
+                "-".to_string()
+            } else {
+                c.archived_versions
+                    .iter()
+                    .map(|v| format!("v{v}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let status_str = match c.guard_status {
+                CellGuardStatus::Active => "Active",
+                CellGuardStatus::Quarantine => "Quarantine",
+            };
+            let cooldown_str = if c.cooldown_remaining_secs > 0 {
+                format!("{}s", c.cooldown_remaining_secs)
+            } else {
+                "ready".to_string()
+            };
+            let prob_str = c.probation_summary.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "   {:<22} {:<13} v{:<4} {:<12} {:<10} {:<6} {:<9} {}\n",
+                c.id,
+                truncate_label(&c.role, 12),
+                c.version,
+                truncate_label(&archived_str, 11),
+                status_str,
+                c.consecutive_failures,
+                cooldown_str,
+                prob_str
+            ));
+        }
+        out.push('\n');
+    }
+
+    // Section 2: Trace summary
+    out.push_str("2. Episodic Trace Summary (traces.jsonl)\n");
+    out.push_str(&format!(
+        "   total_traces            : {}\n   panics (-99)            : {}\n   meta_hot_swap           : {}\n   probation_auto_rollback : {}\n\n",
+        snap.trace_summary.total_traces,
+        snap.trace_summary.panic_count,
+        snap.trace_summary.hot_swap_count,
+        snap.trace_summary.probation_rollback_count
+    ));
+
+    // Section 3: DAG routing view
+    out.push_str("3. Inline DAG Routing View\n");
+    let branch_total = snap.dag_stats.synthesize_hits + snap.dag_stats.remediate_hits;
+    let (synth_pct, rem_pct) = if branch_total == 0 {
+        (0.0, 0.0)
+    } else {
+        (
+            (snap.dag_stats.synthesize_hits as f64 / branch_total as f64) * 100.0,
+            (snap.dag_stats.remediate_hits as f64 / branch_total as f64) * 100.0,
+        )
+    };
+    out.push_str(&format!("   optimizer ({})\n", snap.dag_stats.optimizer_hits));
+    out.push_str(&format!(
+        "     └─> critique ({})\n",
+        snap.dag_stats.critique_hits
+    ));
+    out.push_str(&format!(
+        "           ├─[Optimization]─> synthesize : {} ({:.1}%)\n",
+        snap.dag_stats.synthesize_hits, synth_pct
+    ));
+    out.push_str(&format!(
+        "           └─[Correction]───> remediate  : {} ({:.1}%)\n\n",
+        snap.dag_stats.remediate_hits, rem_pct
+    ));
+
+    // Section 4: Recent N events
+    out.push_str(&format!("4. Recent {} Event(s)\n", recent_limit));
+    if snap.traces.is_empty() || recent_limit == 0 {
+        out.push_str("   (no trace events recorded)\n");
+    } else {
+        let start = snap.traces.len().saturating_sub(recent_limit);
+        out.push_str(&format!(
+            "   {:<4} {:<16} {:<12} {:<13} {:<8} {}\n",
+            "#", "CELL", "ROLE", "INTENT", "DELTA", "ACTION"
+        ));
+        for (offset, t) in snap.traces[start..].iter().enumerate() {
+            let idx = start + offset + 1;
+            let role = t.action.split(':').next().unwrap_or("-");
+            let intent = infer_intent_from_action(&t.action);
+            out.push_str(&format!(
+                "   {:<4} {:<16} {:<12} {:<13} {:+7.2}  {}\n",
+                idx,
+                truncate_label(&t.cell_id, 15),
+                truncate_label(role, 11),
+                intent,
+                t.confidence_delta,
+                truncate_label(&t.action, 64)
+            ));
+        }
+    }
+
+    out
+}
+
+/// Convenience read-only entry point: loads `.neural_invoke` state and renders the status report.
+pub fn inspect_dir(base_dir: &Path, recent_limit: usize) -> Result<String, String> {
+    let snap = load_snapshot(base_dir)?;
+    Ok(render_report(&snap, recent_limit))
+}
+
+fn scan_bin_versions(bin_dir: &Path) -> HashMap<String, Vec<u32>> {
+    let mut map: HashMap<String, Vec<u32>> = HashMap::new();
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(fname) = name.to_str() else { continue };
+        let Some(stem) = fname.strip_suffix(".so") else {
+            continue;
+        };
+        if let Some((cell_id, ver_str)) = stem.rsplit_once("_v") {
+            if let Ok(ver) = ver_str.parse::<u32>() {
+                map.entry(cell_id.to_string()).or_default().push(ver);
+            }
+        }
+    }
+    map
+}
+
+fn infer_role_from_intent(intent: &str) -> String {
+    let lower = intent.to_lowercase();
+    if lower.contains("memory_context") || lower.contains("optimize") {
+        "optimizer".to_string()
+    } else if lower.contains("critique") || lower.contains("switch intent") {
+        "critique".to_string()
+    } else if lower.contains("success_rate") || lower.contains("synthesis") {
+        "synthesize".to_string()
+    } else if lower.contains("remediation") || lower.contains("fallback") {
+        "remediate".to_string()
+    } else {
+        "cell".to_string()
+    }
+}
+
+fn infer_intent_from_action(action: &str) -> &'static str {
+    if action.contains("Correction") || action.contains("correction") || action.starts_with("remediate:") {
+        "Correction"
+    } else if action.contains("Optimization") || action.starts_with("optimizer:") {
+        "Optimization"
+    } else if action.starts_with("synthesize:") {
+        "Synthesis"
+    } else if action.contains("-99") || action.contains("panic") {
+        "Panic(-99)"
+    } else {
+        "-"
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "ok" } else { "missing" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_observe_missing_or_empty_dir_handles_gracefully() {
+        let missing = std::env::temp_dir().join(format!(
+            "neural_invoke_observe_missing_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&missing);
+
+        let snap = load_snapshot(&missing).expect("missing dir must not fail");
+        assert!(!snap.memory_present);
+        assert!(!snap.meta_guard_present);
+        assert!(!snap.traces_present);
+        assert!(snap.cells.is_empty());
+        assert_eq!(snap.trace_summary.total_traces, 0);
+
+        let report = render_report(&snap, 10);
+        assert!(report.contains("(no cells found)"));
+        assert!(report.contains("(no trace events recorded)"));
+
+        // Also test empty 0-byte files inside an existing directory
+        fs::create_dir_all(&missing).unwrap();
+        fs::write(missing.join("memory.json"), "").unwrap();
+        fs::write(missing.join(META_GUARD_FILENAME), "   ").unwrap();
+        fs::write(missing.join(TRACES_FILENAME), "\n\n").unwrap();
+
+        let empty_snap = load_snapshot(&missing).expect("empty files must not fail");
+        assert!(empty_snap.memory_present);
+        assert!(empty_snap.meta_guard_present);
+        assert!(empty_snap.traces_present);
+        assert!(empty_snap.cells.is_empty());
+        assert_eq!(empty_snap.trace_summary.total_traces, 0);
+
+        let _ = fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn test_observe_fixture_data_renders_cells_guard_traces_and_dag() {
+        let dir = std::env::temp_dir().join(format!(
+            "neural_invoke_observe_fixture_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+
+        // Fixture memory.json
+        let memory_json = r#"{
+  "cells": {
+    "cell_opt001": {
+      "id": "cell_opt001",
+      "intent": "Inspect Signal.memory_context and optimize",
+      "signature": "Signal -> Signal",
+      "source_code": "",
+      "so_path": ".neural_invoke/bin/cell_opt001_v2.so",
+      "version": 2,
+      "invocations": 10,
+      "failures": 1,
+      "error_history": [],
+      "next_cells": {}
+    },
+    "cell_bad002": {
+      "id": "cell_bad002",
+      "intent": "Faulty probe",
+      "signature": "Signal -> Signal",
+      "source_code": "",
+      "so_path": ".neural_invoke/bin/cell_bad002_v1.so",
+      "version": 1,
+      "invocations": 0,
+      "failures": 3,
+      "error_history": [],
+      "next_cells": {}
+    }
+  }
+}"#;
+        fs::write(dir.join("memory.json"), memory_json).unwrap();
+
+        // Fixture archived binary on disk
+        fs::write(dir.join("bin/cell_opt001_v1.so"), b"").unwrap();
+        fs::write(dir.join("bin/cell_opt001_v2.so"), b"").unwrap();
+
+        // Fixture meta_guard.json (1 Active in probation, 1 Quarantine)
+        let guard_json = r#"{
+  "cooldown_secs": 60,
+  "max_consecutive_failures": 3,
+  "probation_runs": 5,
+  "probation_max_panics": 2,
+  "cells": {
+    "cell_opt001": {
+      "status": "Active",
+      "consecutive_failures": 0,
+      "last_attempt_epoch_secs": null,
+      "probation": {
+        "candidate_version": 2,
+        "archived": { "version": 1, "so_path": "v1.so", "source_code": "" },
+        "remaining_runs": 3,
+        "panic_count": 0,
+        "max_panics": 2
+      }
+    },
+    "cell_bad002": {
+      "status": "Quarantine",
+      "consecutive_failures": 3,
+      "last_attempt_epoch_secs": null,
+      "probation": null
+    }
+  }
+}"#;
+        fs::write(dir.join(META_GUARD_FILENAME), guard_json).unwrap();
+
+        // Fixture traces.jsonl
+        let traces_jsonl = [
+            r#"{"cell_id":"optimizer","action":"optimizer:tune","confidence_delta":0.05,"timestamp_us":100}"#,
+            r#"{"cell_id":"critique","action":"critique:approve","confidence_delta":0.05,"timestamp_us":101}"#,
+            r#"{"cell_id":"synthesize","action":"synthesize:success_rate=1.00","confidence_delta":0.10,"timestamp_us":102}"#,
+            r#"{"cell_id":"cell_bad002","action":"faulty_probe:panic(-99): index oob","confidence_delta":-0.40,"timestamp_us":103}"#,
+            r#"{"cell_id":"optimizer","action":"optimizer:penalize_prior_failures","confidence_delta":-0.35,"timestamp_us":104}"#,
+            r#"{"cell_id":"critique","action":"critique:escalate_to_correction","confidence_delta":-0.05,"timestamp_us":105}"#,
+            r#"{"cell_id":"remediate","action":"remediate:stabilize(degraded=2)","confidence_delta":0.15,"timestamp_us":106}"#,
+            r#"{"cell_id":"cell_opt001","action":"optimizer:meta_hot_swap(v1->v2)","confidence_delta":0.10,"timestamp_us":107}"#,
+            r#"{"cell_id":"cell_bad002","action":"faulty_probe:probation_auto_rollback(v2->v1)","confidence_delta":-0.25,"timestamp_us":108}"#,
+        ]
+        .join("\n");
+        fs::write(dir.join(TRACES_FILENAME), traces_jsonl).unwrap();
+
+        let snap = load_snapshot(&dir).expect("load fixture");
+        assert_eq!(snap.cells.len(), 2);
+        assert_eq!(snap.trace_summary.total_traces, 9);
+        assert_eq!(snap.trace_summary.panic_count, 1);
+        assert_eq!(snap.trace_summary.hot_swap_count, 1);
+        assert_eq!(snap.trace_summary.probation_rollback_count, 1);
+        assert_eq!(snap.dag_stats.optimizer_hits, 2);
+        assert_eq!(snap.dag_stats.critique_hits, 2);
+        assert_eq!(snap.dag_stats.synthesize_hits, 1);
+        assert_eq!(snap.dag_stats.remediate_hits, 1);
+
+        let report = render_report(&snap, 5);
+        assert!(report.contains("Quarantine"));
+        assert!(report.contains("v2 (rollback->v1, rem=3, panics=0/2)"));
+        assert!(report.contains("synthesize : 1 (50.0%)"));
+        assert!(report.contains("remediate  : 1 (50.0%)"));
+        assert!(report.contains("meta_hot_swap"));
+        assert!(report.contains("probation_auto_rollback"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
