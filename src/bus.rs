@@ -1,12 +1,15 @@
 use crate::memory::NeuronMemory;
-use crate::signal::{now_us, Signal, Trace};
+use crate::signal::{now_us, Intent, Signal, Trace};
 use crate::{ExecutionPath, NeuralRuntime};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_CONTEXT_WINDOW: usize = 32;
+pub const DEFAULT_CONTEXT_WINDOW: usize = 16;
+pub const DEFAULT_DECAY_FACTOR: f64 = 0.85;
+pub const DEFAULT_MAX_HOPS: usize = 16;
 pub const MAX_PERSISTED_TRACES: usize = 1000;
 pub const TRACES_FILENAME: &str = "traces.jsonl";
 
@@ -51,16 +54,97 @@ pub struct ChainResult {
     pub total_elapsed: Duration,
 }
 
+/// Routing rule evaluated synchronously after a DAG node finishes executing.
+#[derive(Debug, Clone)]
+pub enum RouteRule {
+    /// Always continue to the named stage.
+    Always(String),
+    /// Branch dynamically based on `Signal.intent`.
+    ByIntent {
+        routes: Vec<(Intent, String)>,
+        default: Option<String>,
+    },
+    /// Terminal node (end of DAG execution).
+    End,
+}
+
+impl RouteRule {
+    pub fn always(next: impl Into<String>) -> Self {
+        Self::Always(next.into())
+    }
+
+    pub fn by_intent(routes: Vec<(Intent, String)>, default: Option<String>) -> Self {
+        Self::ByIntent { routes, default }
+    }
+
+    pub fn resolve(&self, intent: Intent) -> Option<&str> {
+        match self {
+            RouteRule::Always(next) => Some(next.as_str()),
+            RouteRule::ByIntent { routes, default } => routes
+                .iter()
+                .find(|(k, _)| *k == intent)
+                .map(|(_, target)| target.as_str())
+                .or(default.as_deref()),
+            RouteRule::End => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphNode {
+    pub stage: PipelineStage,
+    pub next: RouteRule,
+}
+
+/// Synchronous, single-threaded inline DAG for Intent-driven routing across compiled `.so` cells.
+#[derive(Debug, Clone)]
+pub struct SignalGraph {
+    entry: String,
+    nodes: HashMap<String, GraphNode>,
+    max_hops: usize,
+}
+
+impl SignalGraph {
+    pub fn new(entry: impl Into<String>) -> Self {
+        Self {
+            entry: entry.into(),
+            nodes: HashMap::new(),
+            max_hops: DEFAULT_MAX_HOPS,
+        }
+    }
+
+    pub fn add_node(mut self, stage: PipelineStage, next: RouteRule) -> Self {
+        self.nodes
+            .insert(stage.name.clone(), GraphNode { stage, next });
+        self
+    }
+
+    pub fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = max_hops;
+        self
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    pub fn node(&self, name: &str) -> Option<&GraphNode> {
+        self.nodes.get(name)
+    }
+}
+
 /// Single-threaded, synchronous inline SignalBus for routing `Signal` envelopes across
 /// compiled C-ABI `.so` cells without passing raw bus pointers across the FFI boundary.
 ///
 /// Supports optional persistent episodic memory (`traces.jsonl`) with `dirty` tracking,
-/// explicit `flush()`, and automatic `Drop` flushing so Hot Path invocations never block on disk I/O.
+/// explicit `flush()`, automatic `Drop` flushing, and step-based confidence decay so old
+/// failures fade as subsequent clean runs succeed.
 #[derive(Debug)]
 pub struct SignalBus {
     path: Option<PathBuf>,
     traces: Vec<Trace>,
     context_window: usize,
+    decay_factor: f64,
     dirty: bool,
 }
 
@@ -83,6 +167,7 @@ impl SignalBus {
             path: None,
             traces: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
+            decay_factor: DEFAULT_DECAY_FACTOR,
             dirty: false,
         }
     }
@@ -101,6 +186,7 @@ impl SignalBus {
                 path: Some(path),
                 traces: Vec::new(),
                 context_window: DEFAULT_CONTEXT_WINDOW,
+                decay_factor: DEFAULT_DECAY_FACTOR,
                 dirty: false,
             });
         }
@@ -132,12 +218,20 @@ impl SignalBus {
             path: Some(path),
             traces,
             context_window: DEFAULT_CONTEXT_WINDOW,
+            decay_factor: DEFAULT_DECAY_FACTOR,
             dirty: false,
         })
     }
 
     pub fn with_context_window(mut self, window: usize) -> Self {
         self.context_window = window;
+        self
+    }
+
+    /// Sets step-based exponential decay factor `(0.0, 1.0]` applied to `confidence_delta`
+    /// in `recent_context()` so older failures gradually fade as clean runs accumulate.
+    pub fn with_decay_factor(mut self, decay_factor: f64) -> Self {
+        self.decay_factor = decay_factor.clamp(0.01, 1.0);
         self
     }
 
@@ -235,13 +329,70 @@ impl SignalBus {
     }
 
     /// Packs the most recent relevant `Trace` entries for injection into `Signal.memory_context`
-    /// prior to crossing the C-ABI JSON boundary.
+    /// prior to crossing the C-ABI JSON boundary, applying step-based exponential decay so
+    /// older failures fade as subsequent clean runs succeed.
     pub fn recent_context(&self) -> Vec<Trace> {
-        if self.traces.len() <= self.context_window {
-            self.traces.clone()
+        let slice = if self.traces.len() <= self.context_window {
+            &self.traces[..]
         } else {
-            self.traces[self.traces.len() - self.context_window..].to_vec()
+            &self.traces[self.traces.len() - self.context_window..]
+        };
+
+        let len = slice.len();
+        let mut out = Vec::with_capacity(len);
+        for (idx, trace) in slice.iter().enumerate() {
+            let age = (len - 1 - idx) as i32;
+            let weight = if (self.decay_factor - 1.0).abs() < f64::EPSILON || age == 0 {
+                1.0
+            } else {
+                self.decay_factor.powi(age)
+            };
+            let mut decayed = trace.clone();
+            decayed.confidence_delta = trace.confidence_delta * weight;
+            out.push(decayed);
         }
+        out
+    }
+
+    /// Dispatches a `Signal` synchronously through a dynamic Intent-routed inline DAG
+    /// in a single thread (zero async runtime, bounded by `graph.max_hops`).
+    pub fn dispatch_graph(
+        &mut self,
+        engine: &mut NeuralRuntime,
+        graph: &SignalGraph,
+        mut signal: Signal,
+    ) -> Result<ChainResult, String> {
+        let chain_start = Instant::now();
+        let mut reports = Vec::new();
+        let mut total_c_abi = Duration::ZERO;
+        let mut current = Some(graph.entry());
+        let mut hops = 0usize;
+
+        while let Some(node_name) = current {
+            if hops >= graph.max_hops {
+                return Err(format!(
+                    "SignalGraph exceeded max_hops ({}) at node `{node_name}`",
+                    graph.max_hops
+                ));
+            }
+            let node = graph
+                .node(node_name)
+                .ok_or_else(|| format!("SignalGraph references unknown node `{node_name}`"))?;
+
+            let report = self.dispatch_stage(engine, &node.stage, &mut signal)?;
+            total_c_abi += report.exec_elapsed;
+            reports.push(report);
+            hops += 1;
+
+            current = node.next.resolve(signal.intent);
+        }
+
+        Ok(ChainResult {
+            signal,
+            stages: reports,
+            total_c_abi_elapsed: total_c_abi,
+            total_elapsed: chain_start.elapsed(),
+        })
     }
 
     /// Dispatches a `Signal` synchronously through an ordered list of stages in a single thread.
@@ -392,10 +543,11 @@ impl SignalBus {
     }
 }
 
-/// Canonical 3-cell perspective pipeline (`optimizer -> critique -> synthesize`) definitions
-/// and reference safe Rust implementations for v0.2 verification.
+/// Canonical perspective pipeline (`optimizer -> critique -> synthesize | remediate`) definitions
+/// and reference safe Rust implementations for v0.2/v0.3b verification.
 pub mod demo_cells {
-    use super::PipelineStage;
+    use super::{PipelineStage, RouteRule, SignalGraph};
+    use crate::signal::Intent;
 
     pub const SIGNAL_SIGNATURE: &str =
         "Signal { intent, payload, confidence, origin, history, memory_context } -> Signal";
@@ -422,6 +574,34 @@ pub mod demo_cells {
             "Compute success_rate from Signal.history (fraction of traces with confidence_delta >= 0.0), enrich Signal.payload with synthesis summary and success_rate, update confidence, and append a Trace",
             SIGNAL_SIGNATURE,
         )
+    }
+
+    pub fn remediate_stage() -> PipelineStage {
+        PipelineStage::new(
+            "remediate",
+            "Handle Correction intent via safe fallback remediation: summarize degraded history, apply stabilizing confidence boost (+0.15), enrich Signal.payload, and append a Trace",
+            SIGNAL_SIGNATURE,
+        )
+    }
+
+    /// Builds the v0.3b dynamic Intent DAG:
+    /// `optimizer -> critique --(Optimization)--> synthesize`
+    /// `                      --(Correction)----> remediate`
+    pub fn perspective_dag() -> SignalGraph {
+        SignalGraph::new("optimizer")
+            .add_node(optimizer_stage(), RouteRule::always("critique"))
+            .add_node(
+                critique_stage(),
+                RouteRule::by_intent(
+                    vec![
+                        (Intent::Optimization, "synthesize".to_string()),
+                        (Intent::Correction, "remediate".to_string()),
+                    ],
+                    Some("synthesize".to_string()),
+                ),
+            )
+            .add_node(synthesize_stage(), RouteRule::End)
+            .add_node(remediate_stage(), RouteRule::End)
     }
 
     pub const OPTIMIZER_CELL_RS: &str = r#"use serde::{Deserialize, Serialize};
@@ -459,7 +639,7 @@ pub fn run(input: Value) -> Result<Value, String> {
     let prior_failures = sig
         .memory_context
         .iter()
-        .filter(|t| t.confidence_delta < -0.2)
+        .filter(|t| t.confidence_delta < -0.2 && !t.action.starts_with("optimizer:"))
         .count();
 
     let (action, delta) = if prior_failures > 0 {
@@ -606,6 +786,67 @@ pub fn run(input: Value) -> Result<Value, String> {
     sig.history.push(Trace {
         cell_id: "synthesize".to_string(),
         action: format!("synthesize:success_rate={:.2}", success_rate),
+        confidence_delta: delta,
+        timestamp_us: ts,
+    });
+
+    serde_json::to_value(&sig).map_err(|e| format!("serialize error: {e}"))
+}
+"#;
+
+    pub const REMEDIATE_CELL_RS: &str = r#"use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+enum Intent {
+    Query,
+    Synthesis,
+    Correction,
+    Optimization,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Trace {
+    cell_id: String,
+    action: String,
+    confidence_delta: f64,
+    timestamp_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Signal {
+    intent: Intent,
+    payload: String,
+    confidence: f64,
+    origin: String,
+    history: Vec<Trace>,
+    memory_context: Vec<Trace>,
+}
+
+pub fn run(input: Value) -> Result<Value, String> {
+    let mut sig: Signal = serde_json::from_value(input).map_err(|e| format!("bad Signal: {e}"))?;
+
+    let degraded_steps = sig
+        .history
+        .iter()
+        .filter(|t| t.confidence_delta < 0.0)
+        .count();
+
+    let delta = 0.15;
+    sig.confidence = (sig.confidence + delta).clamp(0.0, 1.0);
+    sig.payload = format!(
+        "{} | [remediate:fallback_applied,degraded_steps={},stabilized_confidence={:.2}]",
+        sig.payload, degraded_steps, sig.confidence
+    );
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    sig.history.push(Trace {
+        cell_id: "remediate".to_string(),
+        action: format!("remediate:stabilize(degraded={})", degraded_steps),
         confidence_delta: delta,
         timestamp_us: ts,
     });

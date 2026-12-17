@@ -4,7 +4,7 @@ pub mod runtime;
 pub mod signal;
 pub mod synthesizer;
 
-use crate::bus::{ChainResult, PipelineStage, SignalBus, StageReport};
+use crate::bus::{ChainResult, PipelineStage, SignalBus, SignalGraph, StageReport};
 use crate::memory::{push_bounded_error, CellRecord, ErrorEntry, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
 use crate::signal::Signal;
@@ -118,6 +118,19 @@ impl NeuralRuntime {
     ) -> Result<ChainResult, String> {
         let mut bus = std::mem::take(&mut self.bus);
         let res = bus.dispatch_chain(self, stages, signal);
+        self.bus = bus;
+        res
+    }
+
+    /// Dispatches a `Signal` through a dynamic Intent-routed inline DAG using this runtime's
+    /// persistent `SignalBus`.
+    pub fn dispatch_graph(
+        &mut self,
+        graph: &SignalGraph,
+        signal: Signal,
+    ) -> Result<ChainResult, String> {
+        let mut bus = std::mem::take(&mut self.bus);
+        let res = bus.dispatch_graph(self, graph, signal);
         self.bus = bus;
         res
     }
@@ -882,6 +895,119 @@ pub fn run(_input: Value) -> Result<Value, String> {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v03b_dynamic_intent_dag_and_confidence_decay_recovery() {
+        use crate::bus::{demo_cells, PipelineStage};
+        use crate::signal::{Intent, Signal};
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v03b_dag_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let mut engine = NeuralRuntime::new(&test_dir)
+            .expect("init runtime")
+            .with_endpoint("http://127.0.0.1:1/v1/chat/completions");
+
+        let stage_a = demo_cells::optimizer_stage();
+        let stage_b = demo_cells::critique_stage();
+        let stage_c = demo_cells::synthesize_stage();
+        let stage_r = demo_cells::remediate_stage();
+
+        engine
+            .ensure_cell_source(&stage_a.intent, &stage_a.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("compile A");
+        engine
+            .ensure_cell_source(&stage_b.intent, &stage_b.signature, demo_cells::CRITIQUE_CELL_RS)
+            .expect("compile B");
+        engine
+            .ensure_cell_source(&stage_c.intent, &stage_c.signature, demo_cells::SYNTHESIZE_CELL_RS)
+            .expect("compile C");
+        engine
+            .ensure_cell_source(&stage_r.intent, &stage_r.signature, demo_cells::REMEDIATE_CELL_RS)
+            .expect("compile R");
+
+        let dag = demo_cells::perspective_dag();
+
+        // 1. Clean run -> Optimization branch routes to `synthesize`.
+        let res_clean = engine
+            .dispatch_graph(
+                &dag,
+                Signal::new(Intent::Optimization, "plan:v03b", 0.75, "dag_test"),
+            )
+            .expect("clean DAG run");
+        assert_eq!(res_clean.signal.intent, Intent::Optimization);
+        assert_eq!(res_clean.stages.len(), 3);
+        assert_eq!(res_clean.stages[2].stage_name, "synthesize");
+        assert!(res_clean.signal.payload.contains("[synthesize:"));
+
+        // 2. Inject a -99 panic into the bus -> Correction branch routes to `remediate`.
+        let panic_stage = PipelineStage::new(
+            "faulty_probe",
+            "Deliberately panicking probe cell for DAG branching",
+            demo_cells::SIGNAL_SIGNATURE,
+        );
+        let panic_src = r#"use serde_json::Value;
+pub fn run(_input: Value) -> Result<Value, String> {
+    let v: Vec<u8> = Vec::new();
+    let _ = v[0];
+    Ok(Value::Null)
+}
+"#;
+        engine
+            .ensure_cell_source(&panic_stage.intent, &panic_stage.signature, panic_src)
+            .expect("compile faulty probe");
+        let mut probe = Signal::new(Intent::Query, "probe", 0.80, "dag_test");
+        let rep = engine
+            .dispatch_stage(&panic_stage, &mut probe)
+            .expect("survive panic");
+        assert!(rep.recovered_from_panic);
+
+        let res_degraded = engine
+            .dispatch_graph(
+                &dag,
+                Signal::new(Intent::Optimization, "plan:v03b", 0.75, "dag_test"),
+            )
+            .expect("degraded DAG run");
+        assert_eq!(res_degraded.signal.intent, Intent::Correction);
+        assert_eq!(res_degraded.stages.len(), 3);
+        assert_eq!(res_degraded.stages[2].stage_name, "remediate");
+        assert!(res_degraded.signal.payload.contains("[remediate:fallback_applied"));
+
+        // 3. Confidence decay recovery: subsequent runs push the old -99 panic down the
+        //    exponential decay window (0.85^age) until its decayed delta rises above -0.20,
+        //    automatically restoring the Optimization -> synthesize branch.
+        let mut recovered = false;
+        for _ in 0..5 {
+            let res = engine
+                .dispatch_graph(
+                    &dag,
+                    Signal::new(Intent::Optimization, "plan:v03b", 0.75, "dag_test"),
+                )
+                .expect("recovery DAG run");
+            if res.signal.intent == Intent::Optimization
+                && res.stages[2].stage_name == "synthesize"
+            {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "DAG did not recover back to Optimization -> synthesize after confidence decay"
+        );
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }
