@@ -7,6 +7,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_REPORT_FILENAME: &str = "report.html";
+const ACTION_COLLAPSE_THRESHOLD: usize = 140;
+const ACTION_SUMMARY_MAX_CHARS: usize = 115;
 
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS or broken markup.
 pub fn escape_html(input: &str) -> String {
@@ -171,7 +173,7 @@ pub fn render_html_report(snap: &ObserveSnapshot) -> String {
                 delta_class,
                 t.confidence_delta,
                 escape_html(source),
-                escape_html(&t.action),
+                format_action_cell(&t.action),
             ));
         }
     }
@@ -283,6 +285,24 @@ pub fn render_html_report(snap: &ObserveSnapshot) -> String {
   .delta-pos {{ color: var(--green); }}
   .delta-neg {{ color: var(--red); }}
   .action-col {{ max-width: 520px; word-break: break-word; }}
+  .action-details summary {{
+    cursor: pointer;
+    color: var(--text);
+    list-style-position: outside;
+  }}
+  .action-details summary:hover {{ color: var(--blue); }}
+  .action-full {{
+    margin: 6px 0 0 0;
+    padding: 8px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+    font-size: 11px;
+    color: var(--muted);
+  }}
   .filters {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }}
   .filter-btn {{
     background: #21262d;
@@ -543,6 +563,19 @@ pub fn export_html_report(dir: &Path, output_path: &Path) -> Result<PathBuf, Str
     Ok(output_path.to_path_buf())
 }
 
+fn format_action_cell(action: &str) -> String {
+    if action.chars().count() <= ACTION_COLLAPSE_THRESHOLD {
+        return escape_html(action);
+    }
+    let mut preview: String = action.chars().take(ACTION_SUMMARY_MAX_CHARS).collect();
+    preview.push('…');
+    format!(
+        "<details class=\"action-details\"><summary>{}</summary><pre class=\"action-full\">{}</pre></details>",
+        escape_html(&preview),
+        escape_html(action)
+    )
+}
+
 fn infer_intent(action: &str) -> &'static str {
     if action.contains("Correction")
         || action.contains("correction")
@@ -687,5 +720,45 @@ mod tests {
         );
         assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &#39;quote&#39;"));
         assert!(html.contains("&lt;img src=x onerror=alert(&#39;1&#39;)&gt;"));
+    }
+
+    #[test]
+    fn test_render_html_report_collapses_long_actions_with_details() {
+        let short_action = "optimizer:meta_hot_swap(v1->v2,source=local_llm)";
+        let long_action = format!(
+            "faulty_probe[synthetic_test]:meta_rollback(kept=v50,rejected=v51): {} <script>\"bad\"</script>",
+            "case 0: caught panic (-99); ".repeat(10)
+        );
+        assert!(short_action.chars().count() <= ACTION_COLLAPSE_THRESHOLD);
+        assert!(long_action.chars().count() > ACTION_COLLAPSE_THRESHOLD);
+
+        // Short action renders directly without <details>.
+        let short_rendered = format_action_cell(short_action);
+        assert!(!short_rendered.contains("<details"));
+        assert_eq!(short_rendered, escape_html(short_action));
+
+        // Long action wraps in <details><summary>...</summary><pre>...</pre></details> with full escaped text.
+        let snap = ObserveSnapshot {
+            base_dir: ".neural_invoke".to_string(),
+            memory_present: true,
+            meta_guard_present: true,
+            traces_present: true,
+            cells: Vec::new(),
+            trace_summary: TraceSummary {
+                total_traces: 2,
+                ..TraceSummary::default()
+            },
+            dag_stats: DagRoutingStats::default(),
+            traces: vec![
+                Trace::new("cell_short", short_action, 0.10),
+                Trace::new("cell_long", long_action.clone(), -0.05),
+            ],
+        };
+
+        let html = render_html_report(&snap);
+        assert!(html.contains("<details class=\"action-details\"><summary>"));
+        assert!(html.contains("<pre class=\"action-full\">"));
+        assert!(html.contains(&escape_html(&long_action)));
+        assert!(!html.contains("<script>\"bad\"</script>"));
     }
 }
