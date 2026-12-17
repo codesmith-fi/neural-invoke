@@ -47,6 +47,7 @@ pub struct TraceSummary {
     pub total_traces: usize,
     pub panic_count: usize,
     pub hot_swap_count: usize,
+    pub meta_rollback_count: usize,
     pub probation_rollback_count: usize,
 }
 
@@ -155,6 +156,9 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
         }
         if t.action.contains("meta_hot_swap") {
             trace_summary.hot_swap_count += 1;
+        }
+        if t.action.contains("meta_rollback") {
+            trace_summary.meta_rollback_count += 1;
         }
         if t.action.contains("probation_auto_rollback") {
             trace_summary.probation_rollback_count += 1;
@@ -267,19 +271,11 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
         out.push_str("   (no cells found)\n\n");
     } else {
         out.push_str(&format!(
-            "   {:<22} {:<13} {:<5} {:<12} {:<10} {:<6} {:<9} {}\n",
+            "   {:<22} {:<13} {:<5} {:<16} {:<10} {:<6} {:<9} {}\n",
             "CELL_ID", "ROLE", "VER", "ARCHIVED", "STATUS", "FAILS", "COOLDOWN", "PROBATION"
         ));
         for c in &snap.cells {
-            let archived_str = if c.archived_versions.is_empty() {
-                "-".to_string()
-            } else {
-                c.archived_versions
-                    .iter()
-                    .map(|v| format!("v{v}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
+            let archived_str = format_archived_versions(&c.archived_versions);
             let status_str = match c.guard_status {
                 CellGuardStatus::Active => "Active",
                 CellGuardStatus::Quarantine => "Quarantine",
@@ -291,11 +287,11 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
             };
             let prob_str = c.probation_summary.as_deref().unwrap_or("-");
             out.push_str(&format!(
-                "   {:<22} {:<13} v{:<4} {:<12} {:<10} {:<6} {:<9} {}\n",
+                "   {:<22} {:<13} v{:<4} {:<16} {:<10} {:<6} {:<9} {}\n",
                 c.id,
                 truncate_label(&c.role, 12),
                 c.version,
-                truncate_label(&archived_str, 11),
+                archived_str,
                 status_str,
                 c.consecutive_failures,
                 cooldown_str,
@@ -306,13 +302,25 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
     }
 
     // Section 2: Trace summary
+    let hs = snap.trace_summary.hot_swap_count;
+    let mr = snap.trace_summary.meta_rollback_count;
+    let total_attempts = hs + mr;
+    let shadow_pass_rate = if total_attempts == 0 {
+        "n/a (no attempts)".to_string()
+    } else {
+        let pct = (hs as f64 / total_attempts as f64) * 100.0;
+        format!("{pct:.1}% ({hs} hot_swap / ({hs} + {mr}) total attempts)")
+    };
+
     out.push_str("2. Episodic Trace Summary (traces.jsonl)\n");
     out.push_str(&format!(
-        "   total_traces            : {}\n   panics (-99)            : {}\n   meta_hot_swap           : {}\n   probation_auto_rollback : {}\n\n",
+        "   total_traces            : {}\n   panics (-99)            : {}\n   meta_hot_swap           : {}\n   meta_rollback           : {}\n   probation_auto_rollback : {}\n   shadow_pass_rate        : {}\n\n",
         snap.trace_summary.total_traces,
         snap.trace_summary.panic_count,
-        snap.trace_summary.hot_swap_count,
-        snap.trace_summary.probation_rollback_count
+        hs,
+        mr,
+        snap.trace_summary.probation_rollback_count,
+        shadow_pass_rate
     ));
 
     // Section 3: DAG routing view
@@ -373,6 +381,22 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
 pub fn inspect_dir(base_dir: &Path, recent_limit: usize) -> Result<String, String> {
     let snap = load_snapshot(base_dir)?;
     Ok(render_report(&snap, recent_limit))
+}
+
+/// Compact formatter for sorted archived version numbers:
+/// - 0 versions   -> `-`
+/// - 1-3 versions -> `v1` / `v1, v2` / `v1, v2, v3`
+/// - 4+ versions  -> `v{first}..v{last} ({count})`
+pub fn format_archived_versions(versions: &[u32]) -> String {
+    match versions.len() {
+        0 => "-".to_string(),
+        1..=3 => versions
+            .iter()
+            .map(|v| format!("v{v}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        count => format!("v{}..v{} ({count})", versions[0], versions[count - 1]),
+    }
 }
 
 fn scan_bin_versions(bin_dir: &Path) -> HashMap<String, Vec<u32>> {
@@ -559,16 +583,18 @@ mod tests {
             r#"{"cell_id":"critique","action":"critique:escalate_to_correction","confidence_delta":-0.05,"timestamp_us":105}"#,
             r#"{"cell_id":"remediate","action":"remediate:stabilize(degraded=2)","confidence_delta":0.15,"timestamp_us":106}"#,
             r#"{"cell_id":"cell_opt001","action":"optimizer:meta_hot_swap(v1->v2)","confidence_delta":0.10,"timestamp_us":107}"#,
-            r#"{"cell_id":"cell_bad002","action":"faulty_probe:probation_auto_rollback(v2->v1)","confidence_delta":-0.25,"timestamp_us":108}"#,
+            r#"{"cell_id":"cell_bad002","action":"faulty_probe:meta_rollback(kept=v1,rejected=v2): shadow failed","confidence_delta":-0.05,"timestamp_us":108}"#,
+            r#"{"cell_id":"cell_bad002","action":"faulty_probe:probation_auto_rollback(v2->v1)","confidence_delta":-0.25,"timestamp_us":109}"#,
         ]
         .join("\n");
         fs::write(dir.join(TRACES_FILENAME), traces_jsonl).unwrap();
 
         let snap = load_snapshot(&dir).expect("load fixture");
         assert_eq!(snap.cells.len(), 2);
-        assert_eq!(snap.trace_summary.total_traces, 9);
+        assert_eq!(snap.trace_summary.total_traces, 10);
         assert_eq!(snap.trace_summary.panic_count, 1);
         assert_eq!(snap.trace_summary.hot_swap_count, 1);
+        assert_eq!(snap.trace_summary.meta_rollback_count, 1);
         assert_eq!(snap.trace_summary.probation_rollback_count, 1);
         assert_eq!(snap.dag_stats.optimizer_hits, 2);
         assert_eq!(snap.dag_stats.critique_hits, 2);
@@ -580,9 +606,46 @@ mod tests {
         assert!(report.contains("v2 (rollback->v1, rem=3, panics=0/2)"));
         assert!(report.contains("synthesize : 1 (50.0%)"));
         assert!(report.contains("remediate  : 1 (50.0%)"));
-        assert!(report.contains("meta_hot_swap"));
-        assert!(report.contains("probation_auto_rollback"));
+        assert!(report.contains("meta_hot_swap           : 1"));
+        assert!(report.contains("meta_rollback           : 1"));
+        assert!(report.contains("probation_auto_rollback : 1"));
+        assert!(report.contains("shadow_pass_rate        : 50.0% (1 hot_swap / (1 + 1) total attempts)"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_observe_zero_attempts_no_division_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "neural_invoke_observe_zero_attempts_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let traces_jsonl = r#"{"cell_id":"optimizer","action":"optimizer:tune","confidence_delta":0.05,"timestamp_us":1}"#;
+        fs::write(dir.join(TRACES_FILENAME), traces_jsonl).unwrap();
+
+        let snap = load_snapshot(&dir).expect("load snapshot");
+        assert_eq!(snap.trace_summary.hot_swap_count, 0);
+        assert_eq!(snap.trace_summary.meta_rollback_count, 0);
+
+        let report = render_report(&snap, 5);
+        assert!(
+            report.contains("shadow_pass_rate        : n/a (no attempts)"),
+            "expected n/a shadow_pass_rate, got:\n{report}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_archived_versions() {
+        assert_eq!(format_archived_versions(&[]), "-");
+        assert_eq!(format_archived_versions(&[1]), "v1");
+        assert_eq!(format_archived_versions(&[1, 2]), "v1, v2");
+        assert_eq!(format_archived_versions(&[2, 5, 9]), "v2, v5, v9");
+        assert_eq!(format_archived_versions(&[1, 2, 3, 28]), "v1..v28 (4)");
+        assert_eq!(format_archived_versions(&[5, 6, 7, 12]), "v5..v12 (4)");
     }
 }
