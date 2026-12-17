@@ -1,6 +1,6 @@
 use crate::memory::{CellRecord, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
-use crate::signal::{now_us, Signal, Trace};
+use crate::signal::{now_us, Intent, Signal, Trace};
 use crate::synthesizer::{strip_markdown_fences, DEFAULT_LLM_ENDPOINT, DEFAULT_MODEL};
 use crate::NeuralRuntime;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,83 @@ pub const DEFAULT_PROBATION_RUNS: u32 = 5;
 pub const DEFAULT_PROBATION_MAX_PANICS: u32 = 2;
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
 pub const META_GUARD_FILENAME: &str = "meta_guard.json";
+pub const MAX_REPLAY_REGRESSIONS: usize = 5;
+pub const REPLAY_EDGE_LONG_LEN: usize = 2048;
+
+/// Builds a shadow-test replay input suite for `cell_id` from historical `SignalBus` traces:
+/// 1. Regression inputs: up to 5 most recent failing traces (`delta < 0` or `-99` panic) for `cell_id`.
+/// 2. Golden path: 2 clean successful inputs to ensure `v+1` preserves baseline behavior.
+/// 3. Edge cases: empty payload `""` and a long string payload (`2048` bytes).
+pub fn build_shadow_replay_inputs(traces: &[Trace], cell_id: &str) -> Vec<Signal> {
+    let mut suite = Vec::new();
+
+    // 1. Regression inputs (up to 5 newest failing traces for this cell).
+    let mut regressions: Vec<&Trace> = traces
+        .iter()
+        .rev()
+        .filter(|t| {
+            t.cell_id == cell_id
+                && (t.confidence_delta < 0.0
+                    || t.action.contains("-99")
+                    || t.action.contains("panic"))
+        })
+        .take(MAX_REPLAY_REGRESSIONS)
+        .collect();
+    regressions.reverse();
+
+    for trace in regressions {
+        let intent = if trace.action.contains("Correction") || trace.action.contains("correction") {
+            Intent::Correction
+        } else {
+            Intent::Optimization
+        };
+        let mut sig = Signal::new(
+            intent,
+            format!("replay_regression:{}", trace.action),
+            (0.75 + trace.confidence_delta).clamp(0.10, 0.95),
+            "shadow_replay_regression",
+        );
+        sig.memory_context.push(trace.clone());
+        suite.push(sig);
+    }
+
+    // 2. Golden path (2 clean successful inputs).
+    let golden_traces: Vec<&Trace> = traces
+        .iter()
+        .rev()
+        .filter(|t| t.cell_id == cell_id && t.confidence_delta >= 0.0)
+        .take(2)
+        .collect();
+
+    for trace in &golden_traces {
+        suite.push(Signal::new(
+            Intent::Optimization,
+            format!("replay_golden:{}", trace.action),
+            0.80,
+            "shadow_replay_golden",
+        ));
+    }
+    if golden_traces.len() < 2 {
+        let defaults = [
+            (Intent::Optimization, "golden_path:standard_optimization", 0.80),
+            (Intent::Query, "golden_path:clean_query", 0.75),
+        ];
+        for (intent, payload, conf) in defaults.iter().take(2 - golden_traces.len()) {
+            suite.push(Signal::new(*intent, *payload, *conf, "shadow_replay_golden"));
+        }
+    }
+
+    // 3. Edge cases: empty payload and long string payload.
+    suite.push(Signal::new(Intent::Query, "", 0.50, "shadow_replay_edge_empty"));
+    suite.push(Signal::new(
+        Intent::Optimization,
+        "A".repeat(REPLAY_EDGE_LONG_LEN),
+        0.70,
+        "shadow_replay_edge_long",
+    ));
+
+    suite
+}
 
 const FORBIDDEN_TOKENS: &[&str] = &[
     "unsafe",
@@ -854,10 +931,13 @@ pub fn shadow_test(
     }
 }
 
-/// Evaluates a compiled `v+1` candidate via `shadow_test` and either:
-/// - **Hot-Swaps:** archives `v` for rollback, updates `memory.json` and live `NativeRuntime`
-///   handle `v -> v+1`, and records a swap `Trace` into `engine.bus`.
-/// - **Rolls Back:** preserves the live `v` version untouched and records a rejection `Trace`.
+/// Evaluates a compiled `v+1` candidate via `shadow_test` (using `build_shadow_replay_inputs`
+/// from `engine.bus` history when available, falling back to `test_inputs` if history for
+/// `cell_id` is empty) and either:
+/// - **Hot-Swaps:** archives `v` for rollback, enters probation, updates `memory.json` and live
+///   `NativeRuntime` handle `v -> v+1`, and records a swap `Trace` into `engine.bus`.
+/// - **Rolls Back:** preserves the live `v` version untouched, increments `MetaGuard` failure count,
+///   and records a rejection `Trace`.
 pub fn attempt_hot_swap(
     engine: &mut NeuralRuntime,
     cell_id: &str,
@@ -870,7 +950,22 @@ pub fn attempt_hot_swap(
     test_inputs: &[Signal],
     budget_us: f64,
 ) -> Result<HotSwapOutcome, String> {
-    let report = shadow_test(cell_id, candidate_version, candidate_so, test_inputs, budget_us);
+    let has_cell_history = engine.bus.traces().iter().any(|t| t.cell_id == cell_id);
+    let replay_suite;
+    let effective_inputs: &[Signal] = if has_cell_history || test_inputs.is_empty() {
+        replay_suite = build_shadow_replay_inputs(engine.bus.traces(), cell_id);
+        &replay_suite
+    } else {
+        test_inputs
+    };
+
+    let report = shadow_test(
+        cell_id,
+        candidate_version,
+        candidate_so,
+        effective_inputs,
+        budget_us,
+    );
     let existing = engine.memory.get(cell_id).cloned();
     let old_version = existing.as_ref().map(|r| r.version).unwrap_or(0);
 
@@ -1429,5 +1524,42 @@ pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) { (input.t
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_build_shadow_replay_inputs_includes_regressions_golden_and_edges() {
+        let traces = vec![
+            Trace::new("cell_other", "other:panic(-99): ignore me", -0.40),
+            Trace::new("cell_target", "target:panic(-99): index oob at cell.rs:4", -0.40),
+            Trace::new("cell_target", "target:minor_correction", -0.10),
+            Trace::new("cell_target", "target:tuned_ok", 0.05),
+        ];
+
+        let suite = build_shadow_replay_inputs(&traces, "cell_target");
+
+        // 2 regressions (cell_other excluded) + 2 golden + 2 edge cases = 6 inputs
+        assert_eq!(suite.len(), 6);
+
+        // Regression inputs include the actual failing trace for cell_target
+        let regressions: Vec<&Signal> = suite
+            .iter()
+            .filter(|s| s.origin == "shadow_replay_regression")
+            .collect();
+        assert_eq!(regressions.len(), 2);
+        assert!(regressions[0].payload.contains("index oob at cell.rs:4"));
+        assert!(!regressions.iter().any(|s| s.payload.contains("ignore me")));
+
+        // Golden path has 2 inputs
+        let golden_count = suite
+            .iter()
+            .filter(|s| s.origin == "shadow_replay_golden")
+            .count();
+        assert_eq!(golden_count, 2);
+
+        // Edge cases include empty string "" and long string (>= 2048 bytes)
+        assert!(suite.iter().any(|s| s.payload.is_empty()));
+        assert!(suite
+            .iter()
+            .any(|s| s.payload.len() >= REPLAY_EDGE_LONG_LEN));
     }
 }

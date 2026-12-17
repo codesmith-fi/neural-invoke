@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 16;
 pub const DEFAULT_DECAY_FACTOR: f64 = 0.85;
+pub const DECAY_SEVERE: f64 = 0.95;
+pub const DECAY_MINOR_NEGATIVE: f64 = 0.80;
+pub const DECAY_POSITIVE: f64 = 0.85;
 pub const DEFAULT_MAX_HOPS: usize = 16;
 pub const MAX_PERSISTED_TRACES: usize = 1000;
 pub const TRACES_FILENAME: &str = "traces.jsonl";
@@ -144,7 +147,9 @@ pub struct SignalBus {
     path: Option<PathBuf>,
     traces: Vec<Trace>,
     context_window: usize,
-    decay_factor: f64,
+    decay_severe: f64,
+    decay_minor_negative: f64,
+    decay_positive: f64,
     dirty: bool,
 }
 
@@ -167,7 +172,9 @@ impl SignalBus {
             path: None,
             traces: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
-            decay_factor: DEFAULT_DECAY_FACTOR,
+            decay_severe: DECAY_SEVERE,
+            decay_minor_negative: DECAY_MINOR_NEGATIVE,
+            decay_positive: DECAY_POSITIVE,
             dirty: false,
         }
     }
@@ -186,7 +193,9 @@ impl SignalBus {
                 path: Some(path),
                 traces: Vec::new(),
                 context_window: DEFAULT_CONTEXT_WINDOW,
-                decay_factor: DEFAULT_DECAY_FACTOR,
+                decay_severe: DECAY_SEVERE,
+                decay_minor_negative: DECAY_MINOR_NEGATIVE,
+                decay_positive: DECAY_POSITIVE,
                 dirty: false,
             });
         }
@@ -218,7 +227,9 @@ impl SignalBus {
             path: Some(path),
             traces,
             context_window: DEFAULT_CONTEXT_WINDOW,
-            decay_factor: DEFAULT_DECAY_FACTOR,
+            decay_severe: DECAY_SEVERE,
+            decay_minor_negative: DECAY_MINOR_NEGATIVE,
+            decay_positive: DECAY_POSITIVE,
             dirty: false,
         })
     }
@@ -228,10 +239,28 @@ impl SignalBus {
         self
     }
 
-    /// Sets step-based exponential decay factor `(0.0, 1.0]` applied to `confidence_delta`
-    /// in `recent_context()` so older failures gradually fade as clean runs accumulate.
+    /// Overrides all three severity decay factors with a uniform value in `(0.0, 1.0]`.
     pub fn with_decay_factor(mut self, decay_factor: f64) -> Self {
-        self.decay_factor = decay_factor.clamp(0.01, 1.0);
+        let f = decay_factor.clamp(0.01, 1.0);
+        self.decay_severe = f;
+        self.decay_minor_negative = f;
+        self.decay_positive = f;
+        self
+    }
+
+    /// Configures severity-dependent exponential decay factors:
+    /// - `severe`: `-99` panics / escalations (default `0.95`, decays slowly)
+    /// - `minor_negative`: normal `Correction` / minor negative deltas (default `0.80`, recovers fast)
+    /// - `positive`: clean `Optimization` / non-negative deltas (default `0.85`)
+    pub fn with_decay_profile(
+        mut self,
+        severe: f64,
+        minor_negative: f64,
+        positive: f64,
+    ) -> Self {
+        self.decay_severe = severe.clamp(0.01, 1.0);
+        self.decay_minor_negative = minor_negative.clamp(0.01, 1.0);
+        self.decay_positive = positive.clamp(0.01, 1.0);
         self
     }
 
@@ -329,8 +358,10 @@ impl SignalBus {
     }
 
     /// Packs the most recent relevant `Trace` entries for injection into `Signal.memory_context`
-    /// prior to crossing the C-ABI JSON boundary, applying step-based exponential decay so
-    /// older failures fade as subsequent clean runs succeed.
+    /// prior to crossing the C-ABI JSON boundary, applying severity-dependent exponential decay:
+    /// - `-99` panics / escalations decay slowly (`decay_severe = 0.95`)
+    /// - normal `Correction` / small negative deltas decay faster (`decay_minor_negative = 0.80`)
+    /// - clean `Optimization` / non-negative deltas use `decay_positive = 0.85`
     pub fn recent_context(&self) -> Vec<Trace> {
         let slice = if self.traces.len() <= self.context_window {
             &self.traces[..]
@@ -342,16 +373,35 @@ impl SignalBus {
         let mut out = Vec::with_capacity(len);
         for (idx, trace) in slice.iter().enumerate() {
             let age = (len - 1 - idx) as i32;
-            let weight = if (self.decay_factor - 1.0).abs() < f64::EPSILON || age == 0 {
+            let factor = self.decay_factor_for(trace);
+            let weight = if age == 0 || (factor - 1.0).abs() < f64::EPSILON {
                 1.0
             } else {
-                self.decay_factor.powi(age)
+                factor.powi(age)
             };
             let mut decayed = trace.clone();
             decayed.confidence_delta = trace.confidence_delta * weight;
             out.push(decayed);
         }
         out
+    }
+
+    #[inline]
+    fn decay_factor_for(&self, trace: &Trace) -> f64 {
+        let is_severe = trace.action.contains("-99")
+            || trace.action.contains("panic")
+            || trace.action.contains("Escalation")
+            || trace.action.contains("escalation");
+        if is_severe {
+            self.decay_severe
+        } else if trace.confidence_delta < 0.0
+            || trace.action.contains("Correction")
+            || trace.action.contains("correction")
+        {
+            self.decay_minor_negative
+        } else {
+            self.decay_positive
+        }
     }
 
     /// Dispatches a `Signal` synchronously through a dynamic Intent-routed inline DAG
@@ -863,4 +913,38 @@ pub fn run(input: Value) -> Result<Value, String> {
     serde_json::to_value(&sig).map_err(|e| format!("serialize error: {e}"))
 }
 "#;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::Trace;
+
+    #[test]
+    fn test_severity_dependent_decay_in_recent_context() {
+        // Put a -99 panic and a normal Correction warning at identical age in two buses.
+        let mut panic_bus = SignalBus::new();
+        panic_bus.record(Trace::new("cell_a", "probe:panic(-99): oob", -0.40));
+        for i in 0..5 {
+            panic_bus.record(Trace::new("cell_a", format!("optimizer:tune_{i}"), 0.05));
+        }
+
+        let mut corr_bus = SignalBus::new();
+        corr_bus.record(Trace::new("cell_a", "critique:escalate_to_correction", -0.40));
+        for i in 0..5 {
+            corr_bus.record(Trace::new("cell_a", format!("optimizer:tune_{i}"), 0.05));
+        }
+
+        let panic_decayed = panic_bus.recent_context()[0].confidence_delta;
+        let corr_decayed = corr_bus.recent_context()[0].confidence_delta;
+
+        // At age=5: -0.40 * 0.95^5 ≈ -0.3095 vs -0.40 * 0.80^5 ≈ -0.1311.
+        // Severe -99 panic must retain significantly stronger negative weight than minor Correction.
+        assert!(
+            panic_decayed.abs() > corr_decayed.abs(),
+            "expected -99 panic ({panic_decayed}) to decay slower than Correction ({corr_decayed})"
+        );
+        assert!(panic_decayed < -0.25);
+        assert!(corr_decayed > -0.20);
+    }
 }

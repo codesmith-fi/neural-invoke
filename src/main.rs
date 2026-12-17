@@ -18,7 +18,7 @@ fn main() {
 fn run_demo() -> Result<(), String> {
     let mut engine = NeuralRuntime::new(".neural_invoke")?;
 
-    println!("=== neural-invoke v0.3c: Dynamic Intent DAG + Confidence Decay + Meta-Cell Demo ===\n");
+    println!("=== neural-invoke v0.4a: Severity Decay + Replay Shadow Tests Demo ===\n");
     println!(
         "[Startup] Loaded {} persisted episodic trace(s) from {:?}\n",
         engine.bus.traces().len(),
@@ -110,10 +110,10 @@ pub fn run(_input: Value) -> Result<Value, String> {
     print_dag_summary(&res_remediate, demo_bus.traces().len());
 
     // 4. Confidence decay recovery -> clean/remediated runs fade old panic until DAG returns to `synthesize`
-    println!("[4/5] Confidence decay recovery (running follow-up cycles until old -99 fades)...");
+    println!("[4/5] Confidence decay recovery (severe -99 decays slowly at 0.95^age)...");
     let mut recovered_cycle = 0usize;
     let mut res_recovered = None;
-    for cycle in 1..=5 {
+    for cycle in 1..=6 {
         let r = demo_bus.dispatch_graph(
             &mut engine,
             &dag,
@@ -200,7 +200,7 @@ pub fn run(_input: Value) -> Result<Value, String> {
     // 6. v0.3c Meta-Cell Cold Path Demo:
     //    analyze traces -> MetaSolveRequest -> synthesize pure logic -> validate -> compile v+1
     //    -> shadow test -> rollback test (rejected panicking candidate) -> hot-swap (valid v+1)
-    println!("=== [6/6] v0.3c Meta-Cell Cold Path (Shadow Test + Rollback + Hot-Swap) ===");
+    println!("=== [6/6] v0.4a Meta-Cell Cold Path (Replay Shadow Test + Rollback + Hot-Swap) ===");
 
     let mut latencies = HashMap::new();
     latencies.insert(rec_p.id.clone(), 42.0);
@@ -294,10 +294,11 @@ pub fn run(_input: Value) -> Result<Value, String> {
             ..
         } => {
             println!(
-                "  hot_swap_test        : Swapped v{} -> v{} (source={}, archived_v={:?}, avg_lat={:.2}µs, panics={})",
+                "  hot_swap_test        : Swapped v{} -> v{} (source={}, cases={}, archived_v={:?}, avg_lat={:.2}µs, panics={})",
                 old_version,
                 new_version,
                 if used_fallback { "deterministic_fallback" } else { "local_llm" },
+                report.total_cases,
                 archived.as_ref().map(|a| a.version),
                 report.avg_latency_us,
                 report.panic_count
