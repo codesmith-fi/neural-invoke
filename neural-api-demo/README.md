@@ -64,6 +64,8 @@ Näkymässä on livenä:
 - **3 rinnakkaista API-korttia (`api_a`, `api_b`, `api_c`):** raaka tiedostosyöte, normalisoitu JSON-tulos, C-ABI-suoritusaika (`µs`) sekä värikoodattu tila (**🟢 Hot Path**, **🔴 Paniikki -99**, **🟡 Korjataan / Healed**).
 - **Tiivis tapahtumaloki:** kaikki tapahtumat aikajärjestyksessä ja käytetty generaattorilähde (`local_llm`, `secondary_llm` tai `template_fallback`).
 
+> **Suoritusjärjestys live-näkymässä:** Kun kierroksella 3 `api_a` tuo uuden muuttuneen syötteen (`"19.95 EUR"`), raakasyöte näkyy kortilla heti **ennen korjausta** punaisen **🔴 Paniikki -99** -tilan kanssa. Kun itseparannusputki on suorittanut `hot_swap (v1 → v2)` -vaihdon, sama syöte ajetaan automaattisesti uudelleen (**🟡 Healed → v2**) ja loput kierroksen rajapinnat (`api_b`, `api_c`) ajetaan suoraan korjatulla `v2`-solulla.
+
 ### 2. Komentoriviajo (CLI)
 
 ```bash

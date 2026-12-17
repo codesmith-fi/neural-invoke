@@ -102,6 +102,16 @@ cargo run --release -- --export-html /tmp/neural_report.html
 
 Generates a single self-contained dark-theme HTML file (default `.neural_invoke/report.html`) with KPI cards, generator source bar, inline SVG DAG diagram, MetaGuard table, interactive event filter buttons (`All`, `Hot-Swap`, `Rollback`, `Synthetic`, `Panic`, `Probation`), and collapsible `<details>` for long error traces. Open directly in any browser with no network connection required.
 
+### 6. Standalone Multi-Backend Demo (`neural-api-demo/`)
+
+A separate standalone crate in [`neural-api-demo/`](neural-api-demo/README.md) demonstrates the **"1 Intent → 3 Evolving Backend APIs"** scenario across 6 rounds (18 local JSON files with progressive schema drift) plus a zero-dependency live browser dashboard:
+
+```bash
+cd neural-api-demo
+cargo run --release -- --gui        # Live dashboard at http://127.0.0.1:8090
+cargo run --release -- --reset      # Terminal run (6 rounds x 3 backends)
+```
+
 ---
 
 ## Project Structure
@@ -110,6 +120,7 @@ Generates a single self-contained dark-theme HTML file (default `.neural_invoke/
 .
 ├── Cargo.toml           # Dependencies: libloading, serde, serde_json, sha2, ureq
 ├── SPEC.md              # Technical specification
+├── neural-api-demo/     # Standalone 1-Intent -> 3 evolving backends demo + live GUI
 └── src/
     ├── lib.rs           # NeuralRuntime orchestrator & error classification
     ├── runtime.rs       # NativeRuntime, in-memory Library cache & -3 buffer protocol
