@@ -4,8 +4,10 @@ pub mod runtime;
 pub mod signal;
 pub mod synthesizer;
 
+use crate::bus::{ChainResult, PipelineStage, SignalBus, StageReport};
 use crate::memory::{push_bounded_error, CellRecord, ErrorEntry, NeuronMemory};
 use crate::runtime::{ExecError, NativeRuntime};
+use crate::signal::Signal;
 use crate::synthesizer::{SynthesisRequest, Synthesizer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -47,6 +49,7 @@ pub struct RawInvokeResult {
 
 pub struct NeuralRuntime {
     pub memory: NeuronMemory,
+    pub bus: SignalBus,
     pub synthesizer: Synthesizer,
     pub runtime: NativeRuntime,
     last_cell_id: Option<String>,
@@ -57,6 +60,7 @@ impl NeuralRuntime {
         let base_dir = base_dir.into();
         let memory_path = base_dir.join("memory.json");
         let memory = NeuronMemory::load(memory_path)?;
+        let bus = SignalBus::open(&base_dir)?;
         let synthesizer = Synthesizer::new(base_dir);
         let mut runtime = NativeRuntime::new();
 
@@ -71,6 +75,7 @@ impl NeuralRuntime {
 
         Ok(Self {
             memory,
+            bus,
             synthesizer,
             runtime,
             last_cell_id: None,
@@ -87,9 +92,34 @@ impl NeuralRuntime {
         self
     }
 
-    /// Flushes deferred Hot Path metadata updates (`invocations`, `next_cells`) to `memory.json`.
+    /// Flushes deferred Hot Path metadata (`memory.json`) and episodic traces (`traces.jsonl`) to disk.
     pub fn flush_memory(&mut self) -> Result<(), String> {
-        self.memory.flush()
+        self.memory.flush()?;
+        self.bus.flush()
+    }
+
+    /// Dispatches a `Signal` through a single stage using this runtime's persistent `SignalBus`.
+    pub fn dispatch_stage(
+        &mut self,
+        stage: &PipelineStage,
+        signal: &mut Signal,
+    ) -> Result<StageReport, String> {
+        let mut bus = std::mem::take(&mut self.bus);
+        let res = bus.dispatch_stage(self, stage, signal);
+        self.bus = bus;
+        res
+    }
+
+    /// Dispatches a `Signal` through a multi-cell chain using this runtime's persistent `SignalBus`.
+    pub fn dispatch_chain(
+        &mut self,
+        stages: &[PipelineStage],
+        signal: Signal,
+    ) -> Result<ChainResult, String> {
+        let mut bus = std::mem::take(&mut self.bus);
+        let res = bus.dispatch_chain(self, stages, signal);
+        self.bus = bus;
+        res
     }
 
     /// Invokes a cell by `intent` and `signature`, using Hot Path when available,
@@ -473,6 +503,7 @@ impl NeuralRuntime {
 impl Drop for NeuralRuntime {
     fn drop(&mut self) {
         let _ = self.memory.flush();
+        let _ = self.bus.flush();
     }
 }
 
@@ -734,6 +765,123 @@ pub fn run(_input: Value) -> Result<Value, String> {
         assert_eq!(bus.traces().len(), 7);
 
         drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v03a_persistent_episodic_traces_across_restart() {
+        use crate::bus::{demo_cells, PipelineStage, TRACES_FILENAME};
+        use crate::signal::{Intent, Signal};
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v03a_restart_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let stage_a = demo_cells::optimizer_stage();
+        let stage_b = demo_cells::critique_stage();
+        let stage_c = demo_cells::synthesize_stage();
+        let pipeline = vec![stage_a.clone(), stage_b.clone(), stage_c.clone()];
+
+        // --- Instance 1: record a -99 panic (delta < -0.2), flush to disk, and drop ---
+        {
+            let mut engine1 = NeuralRuntime::new(&test_dir)
+                .expect("init instance 1")
+                .with_endpoint("http://127.0.0.1:1/v1/chat/completions");
+
+            engine1
+                .ensure_cell_source(&stage_a.intent, &stage_a.signature, demo_cells::OPTIMIZER_CELL_RS)
+                .expect("compile A");
+            engine1
+                .ensure_cell_source(&stage_b.intent, &stage_b.signature, demo_cells::CRITIQUE_CELL_RS)
+                .expect("compile B");
+            engine1
+                .ensure_cell_source(&stage_c.intent, &stage_c.signature, demo_cells::SYNTHESIZE_CELL_RS)
+                .expect("compile C");
+
+            let panic_stage = PipelineStage::new(
+                "faulty_probe",
+                "Deliberately panicking probe cell for restart persistence",
+                demo_cells::SIGNAL_SIGNATURE,
+            );
+            let panic_src = r#"use serde_json::Value;
+pub fn run(_input: Value) -> Result<Value, String> {
+    let v: Vec<u8> = Vec::new();
+    let _ = v[0];
+    Ok(Value::Null)
+}
+"#;
+            engine1
+                .ensure_cell_source(&panic_stage.intent, &panic_stage.signature, panic_src)
+                .expect("compile faulty probe");
+
+            let mut probe_sig = Signal::new(Intent::Query, "probe", 0.80, "instance_1");
+            let rep = engine1
+                .dispatch_stage(&panic_stage, &mut probe_sig)
+                .expect("instance 1 survives panic");
+            assert!(rep.recovered_from_panic);
+            assert!(engine1.bus.is_dirty());
+
+            let last = engine1.bus.traces().last().expect("panic trace recorded");
+            assert!(last.confidence_delta < -0.2);
+
+            engine1.flush_memory().expect("flush traces to disk");
+            assert!(!engine1.bus.is_dirty());
+        }
+
+        assert!(
+            test_dir.join(TRACES_FILENAME).exists(),
+            "traces.jsonl must exist after flush"
+        );
+
+        // --- Instance 2: fresh startup loads traces.jsonl automatically and reacts immediately ---
+        {
+            let mut engine2 = NeuralRuntime::new(&test_dir).expect("init instance 2");
+            assert_eq!(
+                engine2.bus.traces().len(),
+                1,
+                "instance 2 should load the persisted panic trace on startup"
+            );
+
+            let sig = Signal::new(
+                Intent::Optimization,
+                "plan:post_restart_query",
+                0.75,
+                "instance_2",
+            );
+            let res = engine2
+                .dispatch_chain(&pipeline, sig)
+                .expect("instance 2 adaptive chain");
+
+            // On the VERY FIRST call after restart, optimizer sees the persisted -99 failure
+            // in memory_context and critique escalates Optimization -> Correction.
+            assert_eq!(res.signal.intent, Intent::Correction);
+            assert!(
+                res.signal
+                    .payload
+                    .contains("optimizer:detected_1_prior_failure(s)"),
+                "optimizer did not react to persisted panic: {}",
+                res.signal.payload
+            );
+            assert!(
+                res.signal.payload.contains("critique:escalated_to_Correction"),
+                "critique did not escalate: {}",
+                res.signal.payload
+            );
+            assert!(
+                res.signal.payload.contains("success_rate=0.00"),
+                "synthesize did not compute expected success_rate: {}",
+                res.signal.payload
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

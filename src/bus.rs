@@ -1,9 +1,14 @@
 use crate::memory::NeuronMemory;
 use crate::signal::{now_us, Signal, Trace};
 use crate::{ExecutionPath, NeuralRuntime};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 32;
+pub const MAX_PERSISTED_TRACES: usize = 1000;
+pub const TRACES_FILENAME: &str = "traces.jsonl";
 
 /// Declarative stage in an inline `SignalBus` pipeline.
 #[derive(Debug, Clone)]
@@ -48,10 +53,15 @@ pub struct ChainResult {
 
 /// Single-threaded, synchronous inline SignalBus for routing `Signal` envelopes across
 /// compiled C-ABI `.so` cells without passing raw bus pointers across the FFI boundary.
-#[derive(Debug, Clone)]
+///
+/// Supports optional persistent episodic memory (`traces.jsonl`) with `dirty` tracking,
+/// explicit `flush()`, and automatic `Drop` flushing so Hot Path invocations never block on disk I/O.
+#[derive(Debug)]
 pub struct SignalBus {
+    path: Option<PathBuf>,
     traces: Vec<Trace>,
     context_window: usize,
+    dirty: bool,
 }
 
 impl Default for SignalBus {
@@ -60,12 +70,70 @@ impl Default for SignalBus {
     }
 }
 
+impl Drop for SignalBus {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 impl SignalBus {
+    /// Creates an in-memory-only `SignalBus` (no disk persistence).
     pub fn new() -> Self {
         Self {
+            path: None,
             traces: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
+            dirty: false,
         }
+    }
+
+    /// Opens persistent episodic trace storage at `<base_dir>/traces.jsonl`, loading any
+    /// existing traces automatically.
+    pub fn open(base_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load(base_dir.as_ref().join(TRACES_FILENAME))
+    }
+
+    /// Loads persistent episodic trace storage from a specific JSONL file path.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self {
+                path: Some(path),
+                traces: Vec::new(),
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                dirty: false,
+            });
+        }
+
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read trace history {}: {e}", path.display()))?;
+        let mut traces = Vec::new();
+        for (line_no, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let trace: Trace = serde_json::from_str(trimmed).map_err(|e| {
+                format!(
+                    "Failed to parse trace at {}:{}: {e}",
+                    path.display(),
+                    line_no + 1
+                )
+            })?;
+            traces.push(trace);
+        }
+
+        if traces.len() > MAX_PERSISTED_TRACES {
+            let excess = traces.len() - MAX_PERSISTED_TRACES;
+            traces.drain(0..excess);
+        }
+
+        Ok(Self {
+            path: Some(path),
+            traces,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            dirty: false,
+        })
     }
 
     pub fn with_context_window(mut self, window: usize) -> Self {
@@ -74,17 +142,96 @@ impl SignalBus {
     }
 
     /// Mandatory trace recorder called by the orchestrator after every cell invocation
-    /// (both successful calls and caught `-99` panics).
+    /// (both successful calls and caught `-99` panics). Never performs disk I/O on Hot Path.
     pub fn record(&mut self, trace: Trace) {
         self.traces.push(trace);
+        if self.traces.len() > MAX_PERSISTED_TRACES {
+            let excess = self.traces.len() - MAX_PERSISTED_TRACES;
+            self.traces.drain(0..excess);
+        }
+        if self.path.is_some() {
+            self.dirty = true;
+        }
     }
 
     pub fn traces(&self) -> &[Trace] {
         &self.traces
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn clear(&mut self) {
         self.traces.clear();
+        if self.path.is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Atomically flushes dirty traces to `traces.jsonl` via `.tmp` + `fs::rename`.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let Some(ref path) = self.path else {
+            self.dirty = false;
+            return Ok(());
+        };
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create trace directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let mut buf = String::with_capacity(self.traces.len() * 128);
+        for trace in &self.traces {
+            let line = serde_json::to_string(trace)
+                .map_err(|e| format!("Failed to serialize trace: {e}"))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| {
+                format!(
+                    "Failed to create temp trace file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(buf.as_bytes()).map_err(|e| {
+                format!(
+                    "Failed to write temp trace file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            file.sync_all().map_err(|e| {
+                format!("Failed to sync temp trace file {}: {e}", tmp_path.display())
+            })?;
+        }
+
+        fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "Failed to atomically rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+
+        self.dirty = false;
+        Ok(())
     }
 
     /// Packs the most recent relevant `Trace` entries for injection into `Signal.memory_context`
