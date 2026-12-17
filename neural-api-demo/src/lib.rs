@@ -907,6 +907,14 @@ impl DemoSession {
                             source.as_str()
                         );
                     }
+                    self.push_event(
+                        round,
+                        backend,
+                        "info",
+                        format!("{} (#{attempt}) hylätty validoinnissa: {e}", source.as_str()),
+                        Some(source.as_str().to_string()),
+                    );
+                    on_update(&self.state);
                     attempt_req
                         .target
                         .failure_examples
@@ -927,6 +935,14 @@ impl DemoSession {
                                     source.as_str()
                                 );
                             }
+                            self.push_event(
+                                round,
+                                backend,
+                                "info",
+                                format!("{} (#{attempt}) käännösvirhe v{ver} — yritetään korjata", source.as_str()),
+                                Some(source.as_str().to_string()),
+                            );
+                            on_update(&self.state);
                             attempt_req.target.failure_examples.push(format!(
                                 "Previous Rust code failed to compile with:\n{snippet}\nFix the compiler error cleanly."
                             ));

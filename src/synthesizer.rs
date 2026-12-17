@@ -8,7 +8,7 @@ use std::time::Duration;
 pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "local-model";
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 120;
-pub const DEFAULT_LLM_MAX_TOKENS: u32 = 3072;
+pub const DEFAULT_LLM_MAX_TOKENS: u32 = 2048;
 pub const LLM_TIMEOUT_ENV: &str = "NEURAL_LLM_TIMEOUT_SECS";
 pub const LLM_MAX_TOKENS_ENV: &str = "NEURAL_LLM_MAX_TOKENS";
 pub const SECONDARY_LLM_ENDPOINT_ENV: &str = "NEURAL_SECONDARY_LLM_ENDPOINT";
@@ -93,7 +93,7 @@ Mandatory contract:
 2. In-scope types: `serde_json::Value` is already imported in scope (do NOT re-import `use serde_json::Value;`). Use `serde_json::from_str::<Value>` for JSON parsing instead of hand-writing a JSON parser.
 3. Safety: ALWAYS check slice/input lengths (`is_empty()`, `.get(...)`) to prevent `index out of bounds` panics; handle empty strings, long strings, and NaN/Inf floats safely; NEVER `.unwrap()` or `.expect()`.
 4. Forbidden: NEVER use `unsafe`, `*const`, `*mut`, `extern \"C\"`, `libc`, `ffi`, `std::fs`, `std::io`, `std::net`, `std::process`, `std::env`, `std::thread`, `std::alloc`, `Box::leak`, `include_str!`, `include_bytes!`, or other external crates.
-5. Keep code concise (under ~120 lines), direct, and fast.";
+5. Keep code very compact (~45-65 lines total), zero comments, minimal helper functions, direct and fast.";
 
 /// Builds the structured user prompt for standard cell synthesis, including
 /// `Previous failures to avoid:` only when `failure_feedback` is non-empty.
