@@ -1,6 +1,7 @@
 use crate::meta::CellGuardStatus;
 use crate::observe::{
-    extract_source_tag, format_archived_versions, load_snapshot, ObserveSnapshot,
+    extract_source_tag, format_archived_versions, format_cooldown_status, load_snapshot,
+    ObserveSnapshot,
 };
 use std::fs;
 use std::io::Write;
@@ -84,11 +85,11 @@ pub fn render_html_report(snap: &ObserveSnapshot) -> String {
                 CellGuardStatus::Active => ("badge-ok", "Active"),
                 CellGuardStatus::Quarantine => ("badge-err", "Quarantine"),
             };
-            let cooldown = if c.cooldown_remaining_secs > 0 {
-                format!("{}s", c.cooldown_remaining_secs)
-            } else {
-                "ready".to_string()
-            };
+            let cooldown = format_cooldown_status(
+                c.cooldown_remaining_secs,
+                c.llm_skip_remaining,
+                c.guard_status,
+            );
             let probation = c.probation_summary.as_deref().unwrap_or("-");
 
             cell_rows.push_str(&format!(
@@ -145,6 +146,9 @@ pub fn render_html_report(snap: &ObserveSnapshot) -> String {
             }
             if t.action.contains("probation_") {
                 cats.push("probation");
+            }
+            if t.action.contains("cooldown_skip") {
+                cats.push("cooldown");
             }
 
             let delta_class = if t.confidence_delta > 0.0 {
@@ -444,6 +448,7 @@ pub fn render_html_report(snap: &ObserveSnapshot) -> String {
       <button class="filter-btn" data-filter="synthetic">Synthetic</button>
       <button class="filter-btn" data-filter="panic">Panic</button>
       <button class="filter-btn" data-filter="probation">Probation</button>
+      <button class="filter-btn" data-filter="cooldown">Cooldown</button>
       <span id="visible-count" class="subtitle" style="margin-left:auto"></span>
     </div>
     <div class="table-wrap">
@@ -577,7 +582,9 @@ fn format_action_cell(action: &str) -> String {
 }
 
 fn infer_intent(action: &str) -> &'static str {
-    if action.contains("Correction")
+    if action.contains("cooldown_skip") {
+        "CooldownSkip"
+    } else if action.contains("Correction")
         || action.contains("correction")
         || action.starts_with("remediate:")
     {
@@ -636,6 +643,7 @@ mod tests {
                 guard_status: CellGuardStatus::Quarantine,
                 consecutive_failures: 3,
                 cooldown_remaining_secs: 15,
+                llm_skip_remaining: 2,
                 probation_summary: Some("v5 (rollback->v4, rem=3, panics=0/2)".to_string()),
             }],
             trace_summary: TraceSummary {
@@ -645,6 +653,7 @@ mod tests {
                 meta_rollback_count: 1,
                 synthetic_rollback_count: 2,
                 probation_rollback_count: 1,
+                cooldown_skip_count: 1,
                 generator_sources: GeneratorSourceCounts {
                     local_llm: 2,
                     secondary_llm: 0,
@@ -695,6 +704,7 @@ mod tests {
                 guard_status: CellGuardStatus::Active,
                 consecutive_failures: 0,
                 cooldown_remaining_secs: 0,
+                llm_skip_remaining: 0,
                 probation_summary: None,
             }],
             trace_summary: TraceSummary {

@@ -17,6 +17,8 @@ pub const DEFAULT_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const DEFAULT_PROBATION_RUNS: u32 = 5;
 pub const DEFAULT_PROBATION_MAX_PANICS: u32 = 2;
+pub const DEFAULT_LLM_SKIP_THRESHOLD: u32 = 2;
+pub const DEFAULT_LLM_SKIP_RUNS: u32 = 2;
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 30;
 pub const META_GUARD_FILENAME: &str = "meta_guard.json";
 pub const MAX_REPLAY_REGRESSIONS: usize = 5;
@@ -203,6 +205,10 @@ pub struct CellGuardState {
     pub consecutive_failures: u32,
     pub last_attempt_epoch_secs: Option<u64>,
     pub probation: Option<ProbationState>,
+    #[serde(default)]
+    pub llm_consecutive_failures: u32,
+    #[serde(default)]
+    pub llm_skip_remaining: u32,
 }
 
 impl Default for CellGuardState {
@@ -212,6 +218,8 @@ impl Default for CellGuardState {
             consecutive_failures: 0,
             last_attempt_epoch_secs: None,
             probation: None,
+            llm_consecutive_failures: 0,
+            llm_skip_remaining: 0,
         }
     }
 }
@@ -233,17 +241,30 @@ pub enum ProbationOutcome {
     },
 }
 
+fn default_llm_skip_threshold() -> u32 {
+    DEFAULT_LLM_SKIP_THRESHOLD
+}
+
+fn default_llm_skip_runs() -> u32 {
+    DEFAULT_LLM_SKIP_RUNS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MetaGuardSnapshot {
     cooldown_secs: u64,
     max_consecutive_failures: u32,
     probation_runs: u32,
     probation_max_panics: u32,
+    #[serde(default = "default_llm_skip_threshold")]
+    llm_skip_threshold: u32,
+    #[serde(default = "default_llm_skip_runs")]
+    llm_skip_runs: u32,
     cells: HashMap<String, CellGuardState>,
 }
 
 /// Per-cell safety brake preventing infinite synthesis loops, enforcing cooldowns,
-/// quarantining repeatedly failing cells, and managing post-swap probation auto-rollback.
+/// quarantining repeatedly failing cells, skipping `local_llm` during data-driven cooldown
+/// windows, and managing post-swap probation auto-rollback.
 #[derive(Debug, Clone)]
 pub struct MetaGuard {
     path: Option<PathBuf>,
@@ -251,6 +272,8 @@ pub struct MetaGuard {
     pub max_consecutive_failures: u32,
     pub probation_runs: u32,
     pub probation_max_panics: u32,
+    pub llm_skip_threshold: u32,
+    pub llm_skip_runs: u32,
     pub cells: HashMap<String, CellGuardState>,
     dirty: bool,
 }
@@ -269,6 +292,8 @@ impl MetaGuard {
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
             probation_runs: DEFAULT_PROBATION_RUNS,
             probation_max_panics: DEFAULT_PROBATION_MAX_PANICS,
+            llm_skip_threshold: DEFAULT_LLM_SKIP_THRESHOLD,
+            llm_skip_runs: DEFAULT_LLM_SKIP_RUNS,
             cells: HashMap::new(),
             dirty: false,
         }
@@ -296,6 +321,8 @@ impl MetaGuard {
             max_consecutive_failures: snap.max_consecutive_failures,
             probation_runs: snap.probation_runs,
             probation_max_panics: snap.probation_max_panics,
+            llm_skip_threshold: snap.llm_skip_threshold,
+            llm_skip_runs: snap.llm_skip_runs,
             cells: snap.cells,
             dirty: false,
         })
@@ -315,6 +342,86 @@ impl MetaGuard {
         self.probation_runs = runs;
         self.probation_max_panics = max_panics;
         self
+    }
+
+    pub fn with_llm_skip_policy(mut self, threshold: u32, skip_runs: u32) -> Self {
+        self.llm_skip_threshold = threshold.max(1);
+        self.llm_skip_runs = skip_runs;
+        self
+    }
+
+    /// Inspects recent `traces.jsonl` entries for `cell_id` to detect repeated real
+    /// `meta_rollback` failures and arm the `local_llm` skip window if threshold is reached.
+    pub fn sync_llm_failures_from_traces(&mut self, traces: &[Trace], cell_id: &str) {
+        let mut trailing_real_rollbacks = 0u32;
+        for t in traces.iter().rev() {
+            if t.cell_id != cell_id {
+                continue;
+            }
+            if t.action.contains("cooldown_skip=local_llm")
+                || (t.action.contains("meta_hot_swap") && t.action.contains("source=local_llm"))
+            {
+                break;
+            }
+            let is_synthetic = t.action.contains("meta_rollback_synthetic")
+                || t.action.contains("[synthetic_test]");
+            if t.action.contains("meta_rollback") && !is_synthetic {
+                trailing_real_rollbacks += 1;
+            }
+        }
+
+        if trailing_real_rollbacks >= self.llm_skip_threshold && self.llm_skip_runs > 0 {
+            let state = self.cells.entry(cell_id.to_string()).or_default();
+            if state.llm_skip_remaining == 0 {
+                state.llm_consecutive_failures =
+                    state.llm_consecutive_failures.max(trailing_real_rollbacks);
+                state.llm_skip_remaining = self.llm_skip_runs;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Checks whether `PrimaryLlm` (`local_llm`) should be skipped for `cell_id` due to an active
+    /// data-driven cooldown window or `Quarantine`. Consumes 1 skip step when armed.
+    pub fn consume_primary_llm_skip(&mut self, cell_id: &str) -> Option<String> {
+        let state = self.cells.get_mut(cell_id)?;
+        if state.llm_skip_remaining > 0 {
+            state.llm_skip_remaining -= 1;
+            let rem = state.llm_skip_remaining;
+            if rem == 0 {
+                state.llm_consecutive_failures = 0;
+            }
+            self.dirty = true;
+            return Some(format!("remaining={rem}"));
+        }
+        if state.status == CellGuardStatus::Quarantine {
+            return Some("quarantine".to_string());
+        }
+        None
+    }
+
+    /// Records a `PrimaryLlm` (`local_llm`) synthesis/compile/shadow failure and arms the skip
+    /// window once `llm_consecutive_failures >= llm_skip_threshold`.
+    pub fn record_primary_llm_failure(&mut self, cell_id: &str) -> bool {
+        let state = self.cells.entry(cell_id.to_string()).or_default();
+        state.llm_consecutive_failures += 1;
+        let armed =
+            state.llm_consecutive_failures >= self.llm_skip_threshold && self.llm_skip_runs > 0;
+        if armed {
+            state.llm_skip_remaining = self.llm_skip_runs;
+        }
+        self.dirty = true;
+        armed
+    }
+
+    /// Resets `PrimaryLlm` failure counters and skip window after a successful `local_llm` swap.
+    pub fn record_primary_llm_success(&mut self, cell_id: &str) {
+        let state = self.cells.entry(cell_id.to_string()).or_default();
+        if state.llm_consecutive_failures > 0 || state.llm_skip_remaining > 0 {
+            state.llm_consecutive_failures = 0;
+            state.llm_skip_remaining = 0;
+            self.dirty = true;
+        }
     }
 
     pub fn is_quarantined(&self, cell_id: &str) -> bool {
@@ -382,6 +489,8 @@ impl MetaGuard {
             state.status = CellGuardStatus::Active;
             state.consecutive_failures = 0;
             state.last_attempt_epoch_secs = None;
+            state.llm_consecutive_failures = 0;
+            state.llm_skip_remaining = 0;
             self.dirty = true;
         }
     }
@@ -408,6 +517,8 @@ impl MetaGuard {
             max_consecutive_failures: self.max_consecutive_failures,
             probation_runs: self.probation_runs,
             probation_max_panics: self.probation_max_panics,
+            llm_skip_threshold: self.llm_skip_threshold,
+            llm_skip_runs: self.llm_skip_runs,
             cells: self.cells.clone(),
         };
         let json = serde_json::to_string_pretty(&snap)
@@ -1220,33 +1331,47 @@ where
     let mut next_version = allocate_fresh_version(engine, cell_id, base_version);
     let mut attempted_sources = Vec::with_capacity(3);
 
-    // 1. PrimaryLlm
-    attempted_sources.push(GeneratorSource::PrimaryLlm);
-    if let Ok(code) = primary_fn(req) {
-        let ver = next_version;
-        next_version = allocate_fresh_version(engine, cell_id, ver);
-        if let Ok((so, src)) = wrap_and_compile(engine, cell_id, role, ver, &code) {
-            let outcome = attempt_hot_swap_with_source(
-                engine,
-                cell_id,
-                role,
-                &req.intent_description,
-                &req.signature,
-                ver,
-                &so,
-                &src,
-                &req.test_inputs,
-                req.latency_budget_us,
-                Some(GeneratorSource::PrimaryLlm),
-            )?;
-            if matches!(outcome, HotSwapOutcome::Swapped { .. }) {
-                return Ok(FallbackChainResult {
-                    outcome,
-                    winning_source: Some(GeneratorSource::PrimaryLlm),
-                    attempted_sources,
-                });
+    // 1. PrimaryLlm (skipped during data-driven cooldown window or Quarantine)
+    engine
+        .meta_guard
+        .sync_llm_failures_from_traces(engine.bus.traces(), cell_id);
+    if let Some(skip_reason) = engine.meta_guard.consume_primary_llm_skip(cell_id) {
+        engine.bus.record(Trace {
+            cell_id: cell_id.to_string(),
+            action: format!("{role}:cooldown_skip=local_llm({skip_reason})"),
+            confidence_delta: 0.0,
+            timestamp_us: now_us(),
+        });
+    } else {
+        attempted_sources.push(GeneratorSource::PrimaryLlm);
+        if let Ok(code) = primary_fn(req) {
+            let ver = next_version;
+            next_version = allocate_fresh_version(engine, cell_id, ver);
+            if let Ok((so, src)) = wrap_and_compile(engine, cell_id, role, ver, &code) {
+                let outcome = attempt_hot_swap_with_source(
+                    engine,
+                    cell_id,
+                    role,
+                    &req.intent_description,
+                    &req.signature,
+                    ver,
+                    &so,
+                    &src,
+                    &req.test_inputs,
+                    req.latency_budget_us,
+                    Some(GeneratorSource::PrimaryLlm),
+                )?;
+                if matches!(outcome, HotSwapOutcome::Swapped { .. }) {
+                    engine.meta_guard.record_primary_llm_success(cell_id);
+                    return Ok(FallbackChainResult {
+                        outcome,
+                        winning_source: Some(GeneratorSource::PrimaryLlm),
+                        attempted_sources,
+                    });
+                }
             }
         }
+        engine.meta_guard.record_primary_llm_failure(cell_id);
     }
 
     // 2. SecondaryLlm (only if configured)
@@ -1998,6 +2123,141 @@ pub fn cell_logic(input: &str, _: usize, c: f64) -> (String, f64, u8) { (input.t
             .traces()
             .iter()
             .any(|t| t.action.contains("meta_hot_swap") && t.action.contains("source=local_llm")));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v08_data_driven_local_llm_cooldown_skip_and_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "neural_invoke_v08_llm_cooldown_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let ws_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        if ws_lock.exists() {
+            let _ = std::fs::copy(&ws_lock, test_dir.join("Cargo.lock"));
+        }
+
+        let mut engine = NeuralRuntime::new(&test_dir).expect("init runtime");
+        engine.meta_guard = MetaGuard::new()
+            .with_max_consecutive_failures(10)
+            .with_llm_skip_policy(2, 1);
+
+        let stage = demo_cells::optimizer_stage();
+        let live_v1 = engine
+            .ensure_cell_source(&stage.intent, &stage.signature, demo_cells::OPTIMIZER_CELL_RS)
+            .expect("seed live v1");
+
+        let req = MetaSolveRequest {
+            target: FailureContext {
+                cell_id: live_v1.id.clone(),
+                role: "optimizer".to_string(),
+                current_version: 1,
+                panic_count: 1,
+                failure_count: 1,
+                avg_c_abi_us: 15.0,
+                failure_examples: vec![],
+            },
+            intent_description: stage.intent.clone(),
+            signature: stage.signature.clone(),
+            latency_budget_us: 500.0,
+            test_inputs: vec![Signal::new(Intent::Optimization, "case", 0.75, "test")],
+        };
+
+        // (a) Two consecutive PrimaryLlm failures arm the local_llm cooldown skip window.
+        for _ in 0..2 {
+            let res = run_meta_fallback_chain_with_providers(
+                &mut engine,
+                &req,
+                |_| Err("primary LLM failed".to_string()),
+                None::<fn(&MetaSolveRequest) -> Result<String, String>>,
+            )
+            .expect("fallback run");
+            assert_eq!(res.winning_source, Some(GeneratorSource::TemplateFallback));
+        }
+        assert_eq!(
+            engine
+                .meta_guard
+                .cells
+                .get(&live_v1.id)
+                .unwrap()
+                .llm_skip_remaining,
+            1
+        );
+
+        // (b) During cooldown, PrimaryLlm is NOT called at all -> goes straight to TemplateFallback.
+        let primary_called_during_cooldown = Arc::new(AtomicBool::new(false));
+        let spy_flag = Arc::clone(&primary_called_during_cooldown);
+        let skipped_res = run_meta_fallback_chain_with_providers(
+            &mut engine,
+            &req,
+            move |_| {
+                spy_flag.store(true, Ordering::SeqCst);
+                Err("should not be called".to_string())
+            },
+            None::<fn(&MetaSolveRequest) -> Result<String, String>>,
+        )
+        .expect("cooldown skip run");
+
+        assert!(
+            !primary_called_during_cooldown.load(Ordering::SeqCst),
+            "PrimaryLlm must be skipped during active cooldown"
+        );
+        assert_eq!(
+            skipped_res.winning_source,
+            Some(GeneratorSource::TemplateFallback)
+        );
+        assert_eq!(
+            skipped_res.attempted_sources,
+            vec![GeneratorSource::TemplateFallback]
+        );
+        assert!(engine
+            .bus
+            .traces()
+            .iter()
+            .any(|t| t.action.contains("cooldown_skip=local_llm")));
+
+        // (c) After cooldown ends (skip_remaining == 0), PrimaryLlm is back in normal use.
+        let primary_called_after_cooldown = Arc::new(AtomicBool::new(false));
+        let spy_after = Arc::clone(&primary_called_after_cooldown);
+        let good_primary = r#"pub fn cell_logic(input: &str, _p: usize, c: f64) -> (String, f64, u8) {
+    (format!("{input} | [optimizer:primary_recovered]"), (c + 0.05).clamp(0.0, 1.0), 3)
+}"#;
+        let recovered_res = run_meta_fallback_chain_with_providers(
+            &mut engine,
+            &req,
+            move |_| {
+                spy_after.store(true, Ordering::SeqCst);
+                Ok(good_primary.to_string())
+            },
+            None::<fn(&MetaSolveRequest) -> Result<String, String>>,
+        )
+        .expect("post-cooldown recovery run");
+
+        assert!(
+            primary_called_after_cooldown.load(Ordering::SeqCst),
+            "PrimaryLlm must be called again after cooldown expires"
+        );
+        assert_eq!(
+            recovered_res.winning_source,
+            Some(GeneratorSource::PrimaryLlm)
+        );
+        assert_eq!(
+            engine
+                .meta_guard
+                .cells
+                .get(&live_v1.id)
+                .unwrap()
+                .llm_consecutive_failures,
+            0
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&test_dir);

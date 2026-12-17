@@ -39,6 +39,7 @@ pub struct CellObservability {
     pub guard_status: CellGuardStatus,
     pub consecutive_failures: u32,
     pub cooldown_remaining_secs: u64,
+    pub llm_skip_remaining: u32,
     pub probation_summary: Option<String>,
 }
 
@@ -58,6 +59,7 @@ pub struct TraceSummary {
     pub meta_rollback_count: usize,
     pub synthetic_rollback_count: usize,
     pub probation_rollback_count: usize,
+    pub cooldown_skip_count: usize,
     pub generator_sources: GeneratorSourceCounts,
 }
 
@@ -184,8 +186,13 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
         if t.action.contains("probation_auto_rollback") {
             trace_summary.probation_rollback_count += 1;
         }
+        if t.action.contains("cooldown_skip=local_llm") {
+            trace_summary.cooldown_skip_count += 1;
+        }
 
-        let is_meta_event = t.action.contains("meta_") || t.action.contains("probation_");
+        let is_meta_event = t.action.contains("meta_")
+            || t.action.contains("probation_")
+            || t.action.contains("cooldown_skip");
         if !is_meta_event {
             if t.action.starts_with("optimizer:") || t.cell_id == "optimizer" {
                 dag_stats.optimizer_hits += 1;
@@ -241,6 +248,7 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
             .and_then(|g| g.last_attempt_epoch_secs)
             .map(|last| guard_view.cooldown_secs.saturating_sub(now_secs.saturating_sub(last)))
             .unwrap_or(0);
+        let llm_skip_remaining = guard_rec.map(|g| g.llm_skip_remaining).unwrap_or(0);
         let probation_summary = guard_rec.and_then(|g| g.probation.as_ref()).map(|p| {
             format!(
                 "v{} (rollback->v{}, rem={}, panics={}/{})",
@@ -258,6 +266,7 @@ pub fn load_snapshot(base_dir: &Path) -> Result<ObserveSnapshot, String> {
             guard_status,
             consecutive_failures,
             cooldown_remaining_secs,
+            llm_skip_remaining,
             probation_summary,
         });
     }
@@ -301,11 +310,11 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
                 CellGuardStatus::Active => "Active",
                 CellGuardStatus::Quarantine => "Quarantine",
             };
-            let cooldown_str = if c.cooldown_remaining_secs > 0 {
-                format!("{}s", c.cooldown_remaining_secs)
-            } else {
-                "ready".to_string()
-            };
+            let cooldown_str = format_cooldown_status(
+                c.cooldown_remaining_secs,
+                c.llm_skip_remaining,
+                c.guard_status,
+            );
             let prob_str = c.probation_summary.as_deref().unwrap_or("-");
             out.push_str(&format!(
                 "   {:<22} {:<13} v{:<4} {:<16} {:<10} {:<6} {:<9} {}\n",
@@ -344,6 +353,12 @@ pub fn render_report(snap: &ObserveSnapshot, recent_limit: usize) -> String {
     ));
     if sr > 0 {
         out.push_str(&format!("   meta_rollback_synthetic : {}\n", sr));
+    }
+    if snap.trace_summary.cooldown_skip_count > 0 {
+        out.push_str(&format!(
+            "   cooldown_skip_local_llm : {}\n",
+            snap.trace_summary.cooldown_skip_count
+        ));
     }
     let gs = &snap.trace_summary.generator_sources;
     out.push_str(&format!(
@@ -482,8 +497,28 @@ fn infer_role_from_intent(intent: &str) -> String {
     }
 }
 
+/// Formats the `COOLDOWN` column showing time cooldown and/or data-driven `local_llm` skip state.
+pub fn format_cooldown_status(
+    cooldown_remaining_secs: u64,
+    llm_skip_remaining: u32,
+    status: CellGuardStatus,
+) -> String {
+    match (cooldown_remaining_secs, llm_skip_remaining, status) {
+        (s, n, _) if s > 0 && n > 0 => format!("{s}s/sk:{n}"),
+        (_, n, _) if n > 0 => format!("skip:{n}"),
+        (s, _, _) if s > 0 => format!("{s}s"),
+        (_, _, CellGuardStatus::Quarantine) => "skip:quar".to_string(),
+        _ => "ready".to_string(),
+    }
+}
+
 fn infer_intent_from_action(action: &str) -> &'static str {
-    if action.contains("Correction") || action.contains("correction") || action.starts_with("remediate:") {
+    if action.contains("cooldown_skip") {
+        "CooldownSkip"
+    } else if action.contains("Correction")
+        || action.contains("correction")
+        || action.starts_with("remediate:")
+    {
         "Correction"
     } else if action.contains("Optimization") || action.starts_with("optimizer:") {
         "Optimization"
